@@ -231,6 +231,8 @@ unsafe extern "C" fn did_finish_launching(_this: Id, _cmd: objc::Sel, _notificat
         eprintln!("{APP_NAME}: {message}");
     }
 
+    crate::update::spawn_check();
+
     eprintln!(
         "{APP_NAME}: showing now playing + lyrics on the Touch Bar (tap: play/pause, swipe: previous/next, ✕ closes; Ctrl-C quits)"
     );

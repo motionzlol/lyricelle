@@ -69,6 +69,8 @@ Lyrics come from community databases: [lrc.red](https://lrc.red) first for word-
 
 It also keeps the Touch Bar awake while the bar is open, so the lyrics don't vanish mid-chorus — and lets it sleep normally once you close it.
 
+On launch, Lyricelle checks GitHub Releases for a newer version in the background (at most once every 24 hours) and shows a notification if one exists. Set `LYRICELLE_NO_UPDATE_CHECK=1` to skip the automatic check. You can run the check manually from a terminal with `Lyricelle --check-update` (or `/Applications/Lyricelle.app/Contents/MacOS/Lyricelle --check-update`).
+
 ### For developers
 
 ```sh

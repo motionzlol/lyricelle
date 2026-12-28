@@ -5,8 +5,8 @@
 //! publish an update.
 
 mod cache;
-mod http;
-mod json;
+pub(crate) mod http;
+pub(crate) mod json;
 mod model;
 mod parse;
 mod providers;

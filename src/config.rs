@@ -12,6 +12,7 @@ pub(crate) struct Config {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Command {
     Run(Config),
+    CheckUpdate,
     Help,
 }
 
@@ -24,10 +25,12 @@ where
     I: IntoIterator<Item = String>,
 {
     let mut idle_text: Option<String> = None;
+    let mut check_update = false;
 
     for arg in args {
         match arg.as_str() {
             "-h" | "--help" => return Ok(Command::Help),
+            "--check-update" => check_update = true,
             _ if arg.starts_with('-') && arg.len() > 1 => {
                 return Err(format!("unknown option `{arg}`"));
             }
@@ -41,6 +44,13 @@ where
                 idle_text = Some(arg);
             }
         }
+    }
+
+    if check_update {
+        if idle_text.is_some() {
+            return Err("`--check-update` takes no other arguments".into());
+        }
+        return Ok(Command::CheckUpdate);
     }
 
     Ok(Command::Run(Config {
@@ -66,7 +76,8 @@ IDLE_TEXT is shown next to the placeholder cover when nothing is playing
 (default: \"{DEFAULT_IDLE_TEXT}\").
 
 Options:
-  -h, --help    Show this help and exit
+  -h, --help      Show this help and exit
+  --check-update  Check GitHub for a newer release and exit
 
 Signals:
   SIGHUP, SIGINT, SIGTERM    Quit and remove the Touch Bar (Ctrl-C in a terminal)
@@ -88,6 +99,7 @@ mod tests {
         match command {
             Command::Run(Config { idle_text }) => idle_text,
             Command::Help => panic!("expected Run, got Help"),
+            Command::CheckUpdate => panic!("expected Run, got CheckUpdate"),
         }
     }
 
@@ -110,6 +122,17 @@ mod tests {
     fn recognizes_help() {
         assert_eq!(run(&["-h"]).unwrap(), Command::Help);
         assert_eq!(run(&["--help"]).unwrap(), Command::Help);
+    }
+
+    #[test]
+    fn recognizes_update_check() {
+        assert_eq!(run(&["--check-update"]).unwrap(), Command::CheckUpdate);
+        assert!(run(&["--check-update", "idle"])
+            .unwrap_err()
+            .contains("no other arguments"));
+        assert!(run(&["idle", "--check-update"])
+            .unwrap_err()
+            .contains("no other arguments"));
     }
 
     #[test]

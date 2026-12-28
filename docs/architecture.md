@@ -535,6 +535,19 @@ already made it an accessory) but keeps a bare binary usable for development.
   its output through `lyrics/parse/mod.rs` into `Lyrics`; the service
   generation/cache logic and all Touch Bar rendering stay unchanged.
 
+## Update check
+
+`update.rs` queries `https://api.github.com/repos/motionzlol/lyricelle/releases/latest`
+through the shared curl helper on a background thread at launch. It compares
+the release tag (semver `major.minor.patch`, optional leading `v`, ignoring
+`-pre`/`+build` suffixes) with `CARGO_PKG_VERSION`; only a strictly newer
+version triggers a Notification Center banner via `/usr/bin/osascript`.
+Automatic checks are skipped when `LYRICELLE_NO_UPDATE_CHECK=1` is set or when
+`~/Library/Caches/lyricelle/update-check.stamp` is less than 24 hours old.
+Any network, HTTP, or JSON failure is logged and ignored so the app keeps
+working offline. `--check-update` bypasses the throttle and opt-out, runs the
+check synchronously, prints the result, and exits.
+
 ## Private API risk
 
 `touchbar/private.rs` checks every selector and symbol during `install`, and
