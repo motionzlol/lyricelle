@@ -84,7 +84,7 @@ The helpers behind the scenes:
 
 - **Touch Bar:** private system-modal methods on `NSTouchBar` (`presentSystemModalTouchBar:placement:systemTrayItemIdentifier:`, minimize and dismiss) plus `DFRElementSetControlStripPresenceForIdentifier` and `DFRSystemModalShowsCloseBoxWhenFrontMost` from `DFRFoundation`. Every symbol is resolved at startup and missing ones produce a readable error instead of a crash.
 - **Now Playing:** since macOS 15.4, MediaRemote refuses requests from ordinary apps, so a small dylib (`crates/adapter`) is loaded inside `/usr/bin/perl`, which still has the needed entitlement. It streams metadata and timing frames on stdout and takes playback commands on stdin. See [docs/architecture.md](docs/architecture.md) for the frame formats and data flow.
-- **Keeping the Touch Bar awake:** a `PreventUserIdleDisplaySleep` IOKit power assertion, refreshed with `IOPMAssertionDeclareUserActivity` every 15 seconds while the bar is shown.
+- **Keeping the Touch Bar awake:** a `PreventUserIdleDisplaySleep` IOKit power assertion refreshed with `IOPMAssertionDeclareUserActivity` every 15 seconds, plus a HID guard on Intel Macs that resets the Touch Bar backlight's dimming step to normal whenever macOS dims or switches it off.
 - **Lyrics:** lrc.red is searched first, then LRCLIB; results are cached per track and lookups run on a worker thread.
 
 The code is grouped into `src/app.rs` (AppKit lifecycle and timers), `src/touchbar/` (bar views, lyric rendering, keep-awake), `src/lyrics/` (lookup, parsers, timing math), `src/now_playing/` (helper process and frame parser), and `crates/adapter/` (the MediaRemote dylib). Module boundaries and data flow are documented in [docs/architecture.md](docs/architecture.md).

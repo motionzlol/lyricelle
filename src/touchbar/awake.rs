@@ -1,10 +1,10 @@
 //! Keeps the Touch Bar awake while the bar is presented.
 //!
-//! The Touch Bar dims and then switches off after roughly 30-75 seconds without
-//! input. While the Lyricelle bar is on screen we hold a display-sleep power
-//! assertion and periodically declare user activity, which resets the idle
-//! timer the Touch Bar follows. Both are released when the bar is minimized or
-//! dismissed so normal sleep resumes.
+//! The Touch Bar dims and then switches off after a while without input. While
+//! the Lyricelle bar is on screen we hold a display-sleep power assertion,
+//! refresh user activity every 15 seconds, and (on Intel Macs) watch the Touch
+//! Bar backlight's HID report and undo the system's dim/off step. Everything is
+//! released when the bar is minimized or dismissed so normal sleep resumes.
 
 use std::ffi::c_void;
 use std::sync::Mutex;
@@ -13,7 +13,10 @@ use std::time::{Duration, Instant};
 use crate::objc::{self, msg};
 use crate::sync::lock_or_recover;
 
+use super::backlight::Backlight;
+
 const ACTIVITY_REFRESH: Duration = Duration::from_secs(15);
+const BACKLIGHT_OPEN_RETRY: Duration = Duration::from_secs(5);
 const ASSERTION_LEVEL_ON: u32 = 255;
 const USER_ACTIVE_LOCAL: u32 = 0;
 const ASSERTION_NAME: &str = "Lyricelle keeps the Touch Bar awake";
@@ -47,6 +50,8 @@ struct Awake {
     display_assertion: u32,
     activity_assertion: u32,
     last_declared: Option<Instant>,
+    backlight: Option<Backlight>,
+    last_backlight_attempt: Option<Instant>,
 }
 
 static AWAKE: Mutex<Awake> = Mutex::new(Awake {
@@ -54,6 +59,8 @@ static AWAKE: Mutex<Awake> = Mutex::new(Awake {
     display_assertion: 0,
     activity_assertion: 0,
     last_declared: None,
+    backlight: None,
+    last_backlight_attempt: None,
 });
 
 /// Starts holding the Touch Bar awake. Idempotent while already active.
@@ -73,22 +80,34 @@ pub(super) fn start() {
             awake.display_assertion = id;
         }
     }
+    open_backlight(&mut awake, Instant::now());
     declare_activity(&mut awake);
 }
 
-/// Refreshes user activity when the refresh interval has elapsed. Called from
+/// Keeps the backlight awake and refreshes user activity when due. Called from
 /// the 0.1 s main-loop tick.
 pub(super) fn tick() {
+    let now = Instant::now();
     let mut awake = lock_or_recover(&AWAKE);
-    if !awake.active || !refresh_due(awake.last_declared, Instant::now()) {
+    if !awake.active {
         return;
     }
-    // Declaring activity wakes a sleeping display, so leave manual display
-    // sleep alone and resume refreshing when the display comes back.
-    if unsafe { CGDisplayIsAsleep(CGMainDisplayID()) } != 0 {
+    // Leave manual display sleep alone; refreshing activity would wake it.
+    if display_is_asleep() {
         return;
     }
-    declare_activity(&mut awake);
+    open_backlight(&mut awake, now);
+    let backlight_ok = awake
+        .backlight
+        .as_mut()
+        .is_none_or(|backlight| backlight.keep_awake(now));
+    if !backlight_ok {
+        awake.backlight = None;
+        awake.last_backlight_attempt = Some(now);
+    }
+    if refresh_due(awake.last_declared, now) {
+        declare_activity(&mut awake);
+    }
 }
 
 /// Releases the assertions and lets normal sleep resume.
@@ -105,6 +124,24 @@ pub(super) fn stop() {
         }
     }
     *awake = Awake::default();
+}
+
+fn open_backlight(awake: &mut Awake, now: Instant) {
+    if awake.backlight.is_some() {
+        return;
+    }
+    if awake
+        .last_backlight_attempt
+        .is_some_and(|at| now.saturating_duration_since(at) < BACKLIGHT_OPEN_RETRY)
+    {
+        return;
+    }
+    awake.last_backlight_attempt = Some(now);
+    awake.backlight = Backlight::open();
+}
+
+fn display_is_asleep() -> bool {
+    unsafe { CGDisplayIsAsleep(CGMainDisplayID()) != 0 }
 }
 
 fn refresh_due(last_declared: Option<Instant>, now: Instant) -> bool {

@@ -5,6 +5,7 @@
 //! right. No Objective-C pointers leak out of this module.
 
 mod awake;
+mod backlight;
 mod build;
 mod lyrics;
 mod private;

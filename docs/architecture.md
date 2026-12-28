@@ -41,6 +41,7 @@ main.rs
   │           ├── track.rs      title/artist/cover updates and lyric-region sizing
   │           ├── time.rs       playback time formatting
   │           ├── awake.rs      keep-awake assertions while the bar is shown
+  │           ├── backlight.rs  Intel Touch Bar HID backlight guard
   │           ├── private.rs    private DFRFoundation / NSTouchBar lookups
   │           └── lyrics/
   │                 ├── mod.rs      lyric state, slot transitions, 60 fps refresh
@@ -204,14 +205,23 @@ stays on the main thread.
 ## Keeping the Touch Bar awake
 
 The Touch Bar dims and then switches off after roughly 30-75 seconds without
-input, regardless of which bar is showing. While the Lyricelle bar is
-presented, `touchbar/awake.rs` holds an IOKit
-`PreventUserIdleDisplaySleep` power assertion and refreshes
-`IOPMAssertionDeclareUserActivity` every 15 seconds from the main-loop tick, so
-the system idle timer the Touch Bar follows never expires. Refreshing is
-skipped while the main display is asleep so a manual display sleep is not
-undone. `present()` starts the keep-awake state; `minimize()` and `dismiss()`
-release both assertions so normal sleep resumes as soon as the bar is closed.
+input, regardless of which bar is showing. Lyricelle keeps it awake in two
+layers while the bar is presented, and releases both when it is minimized or
+dismissed:
+
+- `touchbar/awake.rs` holds an IOKit `PreventUserIdleDisplaySleep` power
+  assertion and refreshes `IOPMAssertionDeclareUserActivity` every 15 seconds
+  from the main-loop tick. Refreshing is skipped while the main display is
+  asleep so a manual display sleep is not undone.
+- On Intel/T2 Macs the Touch Bar backlight is an Apple HID device (`05ac:8102`,
+  usage page `0xff12`). `touchbar/backlight.rs` opens it and reads feature
+  report 1 up to four times a second. Byte 2 is the dimming step (1 = normal,
+  2 = dimmed, 3+ = off) and bytes 7..10 hold the brightness factor. When the
+  system raises the step on idle, the report is written back with step 1 and
+  the last factor seen in the normal state, so the panel never stays dimmed or
+  off. If reads start failing the handle is dropped and reopened on the next
+  retry interval.
+
 No permissions or private APIs are involved.
 
 ## Playback time
