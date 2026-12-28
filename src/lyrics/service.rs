@@ -86,6 +86,23 @@ pub(crate) fn request(track: &Track, duration: f64) -> Lookup {
         service.generation
     };
 
+    // Read the disk cache without holding `SERVICE`, so a slow filesystem can
+    // never block the main thread's lyrics status updates.
+    if let Some(status) = super::cache::load(&key) {
+        let mut service = lock_or_recover(&SERVICE);
+        let is_current = service.generation == generation
+            && service.current_key.as_deref() == Some(key.as_str());
+        if service.cache.len() >= MAX_CACHE_ENTRIES {
+            service.cache.clear();
+        }
+        service.cache.insert(key, status.clone());
+        return if is_current {
+            Lookup::Ready(status)
+        } else {
+            Lookup::Unchanged
+        };
+    }
+
     let track = track.clone();
     let worker_key = key.clone();
     let spawned = thread::Builder::new()
@@ -103,12 +120,18 @@ pub(crate) fn request(track: &Track, duration: f64) -> Lookup {
             if is_current {
                 service.pending = Some(result.status.clone());
             }
-            if is_current || !service.cache.contains_key(&worker_key) {
+            let should_cache = is_current || !service.cache.contains_key(&worker_key);
+            if should_cache {
                 if service.cache.len() >= MAX_CACHE_ENTRIES {
                     service.cache.clear();
                 }
-                service.cache.insert(worker_key, result.status);
+                service
+                    .cache
+                    .insert(worker_key.clone(), result.status.clone());
             }
+            drop(service);
+            // Persist successful lookups so replays work offline across runs.
+            super::cache::store(&worker_key, &result.status);
         });
     if let Err(error) = spawned {
         eprintln!("{APP_NAME}: could not start the lyrics worker: {error}");

@@ -84,9 +84,13 @@ crates/adapter/            separate cdylib loaded by /usr/bin/perl
   `Arc` so the refresh can borrow lyrics while mutating view state.
 - **`lyrics/model.rs`** owns the normalized model (`Lyrics`, `LyricLine`,
   `LyricWord`) and pure timing helpers (`Lyrics::active_line`, `sweep_position`,
-  `dots_progress`). **`lyrics/service.rs`** keeps a generation counter, a
-  per-track cache, and one pending result. A lookup runs on a short-lived
-  `lyrics-fetch` thread; stale results are never published.
+  `dots_progress`). **`lyrics/service.rs`** keeps a generation counter, an
+  in-memory per-track cache, and one pending result. A lookup runs on a
+  short-lived `lyrics-fetch` thread; stale results are never published.
+  **`lyrics/cache.rs`** persists successful results (`Ready` and
+  `Instrumental`) as versioned binary files under
+  `~/Library/Caches/lyricelle/lyrics/`; a disk hit answers immediately without
+  the network, and corrupt entries are treated as misses.
 - **`lyrics/providers/`** implements lrc.red-first lookup (`lrc_red.rs`) with
   LRCLIB fallback (`lrclib.rs`) and the title/artist/duration matcher
   (`matching.rs`). `http.rs` wraps the system `/usr/bin/curl` for HTTPS GETs
