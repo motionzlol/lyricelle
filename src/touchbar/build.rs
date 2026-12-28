@@ -197,6 +197,30 @@ pub(super) unsafe fn build_state(api: PrivateApi, delegate: Id, idle_text: &str)
         objc::rect(0.0, 0.0, ARTWORK_SIZE, ARTWORK_SIZE),
         false,
     );
+    // NSTextField places its line fragment at the top of the frame. Size the
+    // label to its intrinsic line height and center that band in the cover box
+    // so the note sits visually in the middle.
+    let placeholder_size: objc::CGSize = msg!(
+        objc::CGSize,
+        (),
+        artwork_placeholder,
+        c"intrinsicContentSize"
+    );
+    if placeholder_size.height.is_finite() && placeholder_size.height > 0.0 {
+        let height = placeholder_size.height.min(ARTWORK_SIZE);
+        msg!(
+            (),
+            (objc::CGRect),
+            artwork_placeholder,
+            c"setFrame:",
+            objc::rect(
+                0.0,
+                centered_label_y(ARTWORK_SIZE, height),
+                ARTWORK_SIZE,
+                height
+            )
+        );
+    }
     msg!((), (Id), artwork_box, c"addSubview:", artwork_placeholder);
 
     let white = msg!(Id, (), class(c"NSColor"), c"whiteColor");
@@ -408,6 +432,15 @@ pub(super) unsafe fn make_label(
     label
 }
 
+/// Y origin that vertically centers a line-height band in the cover box.
+fn centered_label_y(container_height: f64, label_height: f64) -> f64 {
+    if container_height.is_finite() && label_height.is_finite() && label_height > 0.0 {
+        ((container_height - label_height) / 2.0).max(0.0)
+    } else {
+        0.0
+    }
+}
+
 pub(super) unsafe fn make_image(bytes: &[u8]) -> Option<Id> {
     let data = msg!(
         Id,
@@ -456,4 +489,18 @@ unsafe fn make_button(title: &str, target: Id, action: &CStr) -> Id {
         target,
         objc::sel(action)
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::centered_label_y;
+
+    #[test]
+    fn centers_the_placeholder_line_band_in_the_cover_box() {
+        assert_eq!(centered_label_y(26.0, 19.0), 3.5);
+        assert_eq!(centered_label_y(26.0, 26.0), 0.0);
+        assert_eq!(centered_label_y(26.0, 30.0), 0.0);
+        assert_eq!(centered_label_y(26.0, 0.0), 0.0);
+        assert_eq!(centered_label_y(26.0, f64::NAN), 0.0);
+    }
 }

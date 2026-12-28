@@ -566,7 +566,9 @@ fixed small margin | main item | fixed small margin
       `NSImageView` inside fills the box, stretches the square artwork, and is
       clipped by the same corner radius.
     - A **♪** placeholder label inside the box, shown when no artwork is
-      available (and while idle).
+      available (and while idle). Its frame height is set to the label's
+      intrinsic line height and centered vertically in the box, because
+      `NSTextField` otherwise draws the line at the top of its frame.
     - A bold 13 pt white title label and an 11 pt grey artist label below it,
       both single-line with tail truncation. Their frames are sized to the
       actual text + 20 pt padding, capped at 300 pt. If the track has no
