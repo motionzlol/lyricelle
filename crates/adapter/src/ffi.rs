@@ -39,15 +39,11 @@ extern "C" {
 }
 
 extern "C" {
-    pub(super) static _NSConcreteGlobalBlock: c_void;
+    pub(super) static _NSConcreteStackBlock: c_void;
     pub(super) fn dlopen(path: *const c_char, mode: c_int) -> *mut c_void;
     pub(super) fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
 
     pub(super) fn dispatch_get_global_queue(identifier: i64, flags: u64) -> *mut c_void;
-    pub(super) fn dispatch_semaphore_create(value: isize) -> *mut c_void;
-    pub(super) fn dispatch_semaphore_wait(semaphore: *mut c_void, timeout: u64) -> isize;
-    pub(super) fn dispatch_semaphore_signal(semaphore: *mut c_void) -> isize;
-    pub(super) fn dispatch_time(when: u64, delta: i64) -> u64;
 }
 
 macro_rules! msg {

@@ -7,8 +7,8 @@ use crate::lyrics::json::{self, Value};
 use crate::lyrics::parse::parse_ttml;
 
 use super::{
-    number_field, score_candidate, string_field, Candidate, ProviderResult, HTTP_TIMEOUT_SECS,
-    JSON_ACCEPT, MAX_JSON_BYTES, MAX_TTML_BYTES, TEXT_ACCEPT, USER_AGENT,
+    is_transient_status, number_field, score_candidate, string_field, Candidate, ProviderResult,
+    HTTP_TIMEOUT_SECS, JSON_ACCEPT, MAX_JSON_BYTES, MAX_TTML_BYTES, TEXT_ACCEPT, USER_AGENT,
 };
 
 const MAX_LRCRED_CANDIDATES: usize = 3;
@@ -30,17 +30,20 @@ pub(super) fn fetch_lrc_red(want: &Track, duration: f64) -> ProviderResult {
         Ok(response) => response,
         Err(error) => {
             result.note = Some(format!("search failed ({error})"));
+            result.transient = true;
             return result;
         }
     };
     if response.status != 200 {
         result.note = Some(format!("search returned HTTP {}", response.status));
+        result.transient = is_transient_status(response.status);
         return result;
     }
     let root = match json::parse(&response.body) {
         Ok(value) => value,
         Err(error) => {
             result.note = Some(format!("invalid search response ({error})"));
+            result.transient = true;
             return result;
         }
     };
@@ -87,9 +90,19 @@ pub(super) fn fetch_lrc_red(want: &Track, duration: f64) -> ProviderResult {
             HTTP_TIMEOUT_SECS,
         ) {
             Ok(response) if response.status == 200 => response,
-            _ => continue,
+            Ok(response) => {
+                if is_transient_status(response.status) {
+                    result.transient = true;
+                }
+                continue;
+            }
+            Err(_) => {
+                result.transient = true;
+                continue;
+            }
         };
         let Ok(meta) = json::parse(&metadata.body) else {
+            result.transient = true;
             continue;
         };
         let sync = string_field(&meta, "sync").to_ascii_lowercase();
@@ -106,7 +119,16 @@ pub(super) fn fetch_lrc_red(want: &Track, duration: f64) -> ProviderResult {
             HTTP_TIMEOUT_SECS,
         ) {
             Ok(response) if response.status == 200 => response,
-            _ => continue,
+            Ok(response) => {
+                if is_transient_status(response.status) {
+                    result.transient = true;
+                }
+                continue;
+            }
+            Err(_) => {
+                result.transient = true;
+                continue;
+            }
         };
         let ttml = String::from_utf8_lossy(&ttml.body);
         let Ok(lyrics) = parse_ttml(&ttml, sync == "word") else {

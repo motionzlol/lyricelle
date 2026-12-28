@@ -25,7 +25,15 @@ const GESTURE_STATE_ENDED: i64 = 3;
 /// Minimum horizontal travel before a pan counts as a swipe.
 const SWIPE_THRESHOLD: f64 = 20.0;
 
+/// Objective-C method encoding for
+/// `- (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)flag`.
+#[cfg(target_arch = "aarch64")]
+const REOPEN_ENCODING: &CStr = c"B@:@B";
+#[cfg(not(target_arch = "aarch64"))]
+const REOPEN_ENCODING: &CStr = c"c@:@c";
+
 static DELEGATE: AtomicPtr<objc::ObjcObject> = AtomicPtr::new(ptr::null_mut());
+static LYRIC_TIMER: AtomicPtr<objc::ObjcObject> = AtomicPtr::new(ptr::null_mut());
 static STARTUP_IDLE_TEXT: Mutex<Option<String>> = Mutex::new(None);
 /// Track length from the newest timing frame, used when a track arrives so
 /// lyric matching can use the duration.
@@ -112,7 +120,10 @@ unsafe extern "C" fn on_main_loop_tick(_this: Id, _cmd: objc::Sel, _timer: Id) {
     if let Some(status) = lyrics::take_update() {
         touchbar::set_lyrics_status(status);
     }
+    lyrics::maybe_retry();
     touchbar::refresh_playback_time();
+    set_lyric_timer_running(touchbar::needs_lyric_animation());
+    crate::menubar::show_pending_notice();
 }
 
 /// Main-thread timer for the lyric sweep, dots, marquee, and transitions.
@@ -120,7 +131,55 @@ unsafe extern "C" fn on_lyric_tick(_this: Id, _cmd: objc::Sel, _timer: Id) {
     touchbar::refresh_lyrics();
 }
 
-/// Touch Bar "♪" strip button action.
+/// Starts or stops the 60 fps lyric timer so idle, paused, or minimized states
+/// do not keep waking the main run loop 60 times a second.
+unsafe fn set_lyric_timer_running(running: bool) {
+    let current = LYRIC_TIMER.load(Ordering::Relaxed);
+    if running {
+        if !current.is_null() {
+            return;
+        }
+        let fire_date = msg!(Id, (), msg!(Id, (), class(c"NSDate"), c"alloc"), c"init");
+        let timer = msg!(
+            Id,
+            (Id, f64, Id, objc::Sel, Id, objc::Bool),
+            msg!(Id, (), class(c"NSTimer"), c"alloc"),
+            c"initWithFireDate:interval:target:selector:userInfo:repeats:",
+            fire_date,
+            LYRIC_TICK,
+            delegate(),
+            sel(c"onLyricTick:"),
+            null_mut(),
+            c_bool(true)
+        );
+        if !fire_date.is_null() {
+            msg!((), (), fire_date, c"release");
+        }
+        let run_loop = msg!(Id, (), class(c"NSRunLoop"), c"mainRunLoop");
+        if timer.is_null() || run_loop.is_null() {
+            if !timer.is_null() {
+                msg!((), (), timer, c"release");
+            }
+            eprintln!("{APP_NAME}: could not start the lyric animation timer");
+            return;
+        }
+        msg!(
+            (),
+            (Id, Id),
+            run_loop,
+            c"addTimer:forMode:",
+            timer,
+            objc::NSRunLoopCommonModes
+        );
+        LYRIC_TIMER.store(timer, Ordering::Relaxed);
+    } else if !current.is_null() {
+        LYRIC_TIMER.store(null_mut(), Ordering::Relaxed);
+        msg!((), (), current, c"invalidate");
+        msg!((), (), current, c"release");
+    }
+}
+
+/// Touch Bar "♪" strip button action, also used by the menu bar "Show" item.
 unsafe extern "C" fn show_bar(_this: Id, _cmd: objc::Sel, _sender: Id) {
     touchbar::present();
 }
@@ -128,6 +187,27 @@ unsafe extern "C" fn show_bar(_this: Id, _cmd: objc::Sel, _sender: Id) {
 /// Touch Bar "✕" button action.
 unsafe extern "C" fn close_bar(_this: Id, _cmd: objc::Sel, _sender: Id) {
     touchbar::minimize();
+}
+
+/// Menu bar "Quit Lyricelle" action.
+unsafe extern "C" fn quit_app(_this: Id, _cmd: objc::Sel, _sender: Id) {
+    stop_app();
+}
+
+/// Menu bar "Check for Updates…" action.
+unsafe extern "C" fn check_for_updates(_this: Id, _cmd: objc::Sel, _sender: Id) {
+    crate::update::spawn_manual_check();
+}
+
+/// Opening the app again (for example from Finder) brings the bar back.
+unsafe extern "C" fn application_should_handle_reopen(
+    _this: Id,
+    _cmd: objc::Sel,
+    _sender: Id,
+    _has_visible_windows: objc::Bool,
+) -> objc::Bool {
+    touchbar::present();
+    c_bool(true)
 }
 
 /// Maps a horizontal pan to a media command in the finger's direction.
@@ -184,46 +264,37 @@ unsafe extern "C" fn did_finish_launching(_this: Id, _cmd: objc::Sel, _notificat
         return;
     }
 
+    crate::menubar::install_status_item(delegate());
+
+    // Common modes keep the clock running while a gesture is tracked or an
+    // alert is open.
+    let run_loop = msg!(Id, (), class(c"NSRunLoop"), c"mainRunLoop");
     let timer = msg!(
         Id,
         (f64, Id, objc::Sel, Id, objc::Bool),
         class(c"NSTimer"),
-        c"scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:",
+        c"timerWithTimeInterval:target:selector:userInfo:repeats:",
         MAIN_LOOP_TICK,
         delegate(),
         sel(c"onMainLoopTick:"),
         null_mut(),
         c_bool(true)
     );
-    if timer.is_null() {
-        eprintln!("{APP_NAME}: could not start the main-loop timer");
-    }
-
-    // Common modes keep the sweep running while a gesture is being tracked.
-    let lyric_timer = msg!(
-        Id,
-        (f64, Id, objc::Sel, Id, objc::Bool),
-        class(c"NSTimer"),
-        c"timerWithTimeInterval:target:selector:userInfo:repeats:",
-        LYRIC_TICK,
-        delegate(),
-        sel(c"onLyricTick:"),
-        null_mut(),
-        c_bool(true)
-    );
-    let run_loop = msg!(Id, (), class(c"NSRunLoop"), c"mainRunLoop");
-    if !lyric_timer.is_null() && !run_loop.is_null() {
+    if !timer.is_null() && !run_loop.is_null() {
         msg!(
             (),
             (Id, Id),
             run_loop,
             c"addTimer:forMode:",
-            lyric_timer,
+            timer,
             objc::NSRunLoopCommonModes
         );
     } else {
-        eprintln!("{APP_NAME}: could not start the lyric animation timer");
+        eprintln!("{APP_NAME}: could not start the main-loop timer");
     }
+
+    // The 60 fps lyric timer is started and invalidated on demand by
+    // `set_lyric_timer_running` from the main-loop tick.
 
     touchbar::present();
 
@@ -234,7 +305,7 @@ unsafe extern "C" fn did_finish_launching(_this: Id, _cmd: objc::Sel, _notificat
     crate::update::spawn_check();
 
     eprintln!(
-        "{APP_NAME}: showing now playing + lyrics on the Touch Bar (tap: play/pause, swipe: previous/next, ✕ closes; Ctrl-C quits)"
+        "{APP_NAME}: showing now playing + lyrics on the Touch Bar (tap: play/pause, swipe: previous/next, ✕ closes; ♪ in the menu bar to quit)"
     );
 }
 
@@ -257,7 +328,7 @@ unsafe fn make_delegate_class() -> Result<Id, String> {
         return Err("could not allocate the app delegate class".into());
     }
 
-    let methods: [(&CStr, Imp); 8] = [
+    let methods: [(&CStr, Imp); 10] = [
         (
             c"applicationDidFinishLaunching:",
             did_finish_launching as *const () as Imp,
@@ -268,6 +339,8 @@ unsafe fn make_delegate_class() -> Result<Id, String> {
         ),
         (c"showBar:", show_bar as *const () as Imp),
         (c"closeBar:", close_bar as *const () as Imp),
+        (c"quitApp:", quit_app as *const () as Imp),
+        (c"checkForUpdates:", check_for_updates as *const () as Imp),
         (c"onMainLoopTick:", on_main_loop_tick as *const () as Imp),
         (c"onLyricTick:", on_lyric_tick as *const () as Imp),
         (c"mediaPan:", media_pan as *const () as Imp),
@@ -284,6 +357,20 @@ unsafe fn make_delegate_class() -> Result<Id, String> {
                 name.to_string_lossy()
             ));
         }
+    }
+
+    let reopen_name = c"applicationShouldHandleReopen:hasVisibleWindows:";
+    let added = objc::class_addMethod(
+        cls,
+        sel(reopen_name),
+        application_should_handle_reopen as *const () as Imp,
+        REOPEN_ENCODING.as_ptr(),
+    );
+    if !bool_from_c(added) {
+        return Err(format!(
+            "could not add Objective-C method {}",
+            reopen_name.to_string_lossy()
+        ));
     }
 
     objc::objc_registerClassPair(cls);

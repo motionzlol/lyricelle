@@ -127,6 +127,21 @@ impl PrivateApi {
         }
     }
 
+    /// Re-registers the Control Strip item so it recovers after a Touch Bar
+    /// service restart, removing the previous registration first when the
+    /// private remove method is available so repeated presents cannot
+    /// duplicate it. Returns `false` when the remove method is unavailable.
+    pub(super) fn reregister_tray_item(&self, item: Id) -> bool {
+        let Some(remove) = self.remove_tray_item else {
+            return false;
+        };
+        unsafe {
+            remove(self.touch_bar_item, sel(c"removeSystemTrayItem:"), item);
+        }
+        self.add_tray_item(item);
+        true
+    }
+
     pub(super) fn set_strip_presence(&self, identifier: Id, present: bool) {
         unsafe {
             (self.set_strip_presence)(identifier, c_bool(present));

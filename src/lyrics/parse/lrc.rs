@@ -26,11 +26,11 @@ pub(crate) fn parse_lrc(text: &str) -> Result<Lyrics, String> {
         if content.is_empty() {
             continue;
         }
-        let (display, words) = parse_lrc_words(content);
+        let (display, words) = parse_lrc_words(content, stamps[0]);
         if display.trim().is_empty() {
             continue;
         }
-        let line_end = words.iter().rev().find_map(|word| word.end);
+        let line_end = words.last().and_then(|word| word.end);
         for stamp in stamps {
             raw.push(RawLine {
                 text: display.clone(),
@@ -68,27 +68,27 @@ fn parse_lrc_time(text: &str) -> Option<f64> {
     (value.is_finite() && value >= 0.0).then_some(value)
 }
 
-fn parse_lrc_words(content: &str) -> (String, Vec<LrcWord>) {
+fn parse_lrc_words(content: &str, line_start: f64) -> (String, Vec<LrcWord>) {
     let mut display = String::new();
     let mut words: Vec<LrcWord> = Vec::new();
     let mut char_count = 0usize;
     let mut active_start: Option<f64> = None;
     let mut word_start = 0usize;
+    let mut has_inline_tag = false;
     let mut rest = content;
 
     while !rest.is_empty() {
         if let Some(after_open) = rest.strip_prefix('<') {
             if let Some(close) = after_open.find('>') {
                 if let Some(stamp) = parse_lrc_time(&after_open[..close]) {
-                    if let Some(start) = active_start.take() {
-                        if char_count > word_start {
-                            words.push(LrcWord {
-                                char_start: word_start,
-                                char_end: char_count,
-                                start,
-                                end: Some(stamp),
-                            });
-                        }
+                    has_inline_tag = true;
+                    if char_count > word_start {
+                        words.push(LrcWord {
+                            char_start: word_start,
+                            char_end: char_count,
+                            start: active_start.unwrap_or(line_start),
+                            end: Some(stamp),
+                        });
                     }
                     active_start = Some(stamp);
                     word_start = char_count;
@@ -97,22 +97,27 @@ fn parse_lrc_words(content: &str) -> (String, Vec<LrcWord>) {
                 }
             }
         }
+        // A '<' that does not start a valid timestamp is literal lyric text.
+        // Consume it (or the text up to the next '<') so the loop always makes
+        // progress, even for malformed tags such as `<3`, `<i>`, or a lone `<`.
         let next_tag = rest.find('<').unwrap_or(rest.len());
-        let segment = &rest[..next_tag];
+        let segment = if next_tag == 0 {
+            "<"
+        } else {
+            &rest[..next_tag]
+        };
         display.push_str(segment);
         char_count += segment.chars().count();
-        rest = &rest[next_tag..];
+        rest = &rest[segment.len()..];
     }
 
-    if let Some(start) = active_start {
-        if char_count > word_start {
-            words.push(LrcWord {
-                char_start: word_start,
-                char_end: char_count,
-                start,
-                end: None,
-            });
-        }
+    if has_inline_tag && char_count > word_start {
+        words.push(LrcWord {
+            char_start: word_start,
+            char_end: char_count,
+            start: active_start.unwrap_or(line_start),
+            end: None,
+        });
     }
     (display, words)
 }
@@ -136,5 +141,73 @@ mod tests {
         assert_eq!(first.words[1].end, 11.2);
         assert_eq!(lyrics.lines[1].text, "Again");
         assert_eq!(lyrics.lines[1].end, 14.5);
+    }
+
+    #[test]
+    fn treats_stray_angle_brackets_as_literal_text_and_terminates() {
+        let cases = [
+            "[00:10.00]<3\n",
+            "[00:10.00]<i>hello</i>\n",
+            "[00:10.00]hello <00:10.50>world <broken\n",
+            "[00:10.00]<00:10.00>hello <00:11.00>world <\n",
+            "[00:10.00]\u{1f600} <3 <00:11.00>you <00:12.00>\n",
+        ];
+        for case in cases {
+            let lyrics = parse_lrc(case).unwrap_or_else(|_| panic!("did not parse: {case:?}"));
+            assert!(!lyrics.lines.is_empty());
+        }
+
+        let lyrics = parse_lrc("[00:10.00]<3 <00:11.00>you <00:12.00>\n").unwrap();
+        let line = &lyrics.lines[0];
+        assert_eq!(line.text, "<3 you");
+        assert_eq!(line.words.len(), 2);
+        assert_eq!(line.words[0].start, 10.0);
+        assert_eq!(line.words[0].end, 11.0);
+        assert_eq!(line.words[1].start, 11.0);
+        assert_eq!(line.words[1].end, 12.0);
+        assert_eq!(line.end, 12.0);
+    }
+
+    #[test]
+    fn final_word_uses_the_next_line_or_a_short_tail_when_no_end_tag_exists() {
+        let lrc = "[00:10.00]<00:10.00>Hello <00:10.50>world\n[00:20.00]Next\n";
+        let lyrics = parse_lrc(lrc).unwrap();
+        let first = &lyrics.lines[0];
+        assert_eq!(first.text, "Hello world");
+        assert_eq!(first.words[1].start, 10.5);
+        assert_eq!(first.words[1].end, 20.0);
+        assert_eq!(first.end, 20.0);
+
+        let single = parse_lrc("[00:10.00]<00:10.00>Hello <00:10.50>world\n").unwrap();
+        let line = &single.lines[0];
+        assert_eq!(line.words[1].end, 12.5);
+        assert_eq!(line.end, 12.5);
+    }
+
+    #[test]
+    fn leading_untimed_text_gets_its_own_word_range() {
+        let lyrics =
+            parse_lrc("[00:10.00]Hello <00:11.00>world <00:12.00>\n[00:13.00]Again\n").unwrap();
+        let line = &lyrics.lines[0];
+        assert_eq!(line.text, "Hello world");
+        assert!(lyrics.word_synced);
+        assert_eq!(line.words.len(), 2);
+        assert_eq!(line.words[0].char_start, 0);
+        assert_eq!(line.words[0].char_end, 6);
+        assert_eq!(line.words[0].start, 10.0);
+        assert_eq!(line.words[0].end, 11.0);
+        assert_eq!(line.words[1].char_start, 6);
+        assert_eq!(line.words[1].char_end, 11);
+        assert_eq!(line.words[1].start, 11.0);
+        assert_eq!(line.words[1].end, 12.0);
+    }
+
+    #[test]
+    fn plain_lrc_lines_stay_line_synced() {
+        let lyrics = parse_lrc("[00:10.00]Hello world\n[00:12.00]Again\n").unwrap();
+        assert!(!lyrics.word_synced);
+        assert_eq!(lyrics.lines[0].words.len(), 1);
+        assert_eq!(lyrics.lines[0].words[0].char_start, 0);
+        assert_eq!(lyrics.lines[0].words[0].char_end, 11);
     }
 }

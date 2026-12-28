@@ -1,11 +1,12 @@
-//! Keeps the Touch Bar awake while the bar is presented.
+//! Keeps the Touch Bar awake while a track is playing and the bar is presented.
 //!
 //! The Touch Bar dims and then switches off after a while without input. While
-//! the Lyricelle bar is on screen we hold a display-sleep power assertion,
-//! refresh user activity every 15 seconds, and undo the system's dim/off step
-//! (through `DFRBrightnessClient` on Apple Silicon, or the backlight's HID
-//! report on Intel/T2). Everything is released when the bar is minimized or
-//! dismissed so normal sleep resumes.
+//! the Lyricelle bar is on screen and playback is running we hold a
+//! display-sleep power assertion, refresh user activity every 15 seconds, and
+//! undo the system's dim/off step (through `DFRBrightnessClient` on Apple
+//! Silicon, or the backlight's HID report on Intel/T2). Everything is released
+//! when playback pauses, the bar is minimized, or the app quits so normal
+//! display sleep and screen locking resume.
 
 use std::ffi::c_void;
 use std::sync::Mutex;
@@ -67,6 +68,9 @@ static AWAKE: Mutex<Awake> = Mutex::new(Awake {
 /// Starts holding the Touch Bar awake. Idempotent while already active.
 pub(super) fn start() {
     let mut awake = lock_or_recover(&AWAKE);
+    if awake.active {
+        return;
+    }
     awake.active = true;
     if awake.display_assertion == 0 {
         let mut id = 0;

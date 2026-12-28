@@ -62,12 +62,13 @@ pub(super) fn finalize(mut raw: Vec<RawLine>, word_synced_hint: bool) -> Result<
         let explicit = cleaned[index]
             .end
             .filter(|end| end.is_finite() && *end > start);
+        // Only the final word's own end can close the line. Falling back to an
+        // earlier word's end would end the line before the last word is sung.
         let last_word_end = cleaned[index]
             .words
-            .iter()
-            .rev()
-            .filter_map(|word| word.end)
-            .find(|end| *end > start);
+            .last()
+            .and_then(|word| word.end)
+            .filter(|end| *end > start);
         cleaned[index].end = Some(
             explicit
                 .or(last_word_end)

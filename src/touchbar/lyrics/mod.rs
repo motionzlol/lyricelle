@@ -59,6 +59,7 @@ const SCROLL_END_SLACK: f64 = 4.0;
 
 const STATUS_LOADING: &str = "Finding lyrics…";
 const STATUS_UNAVAILABLE: &str = "No synced lyrics";
+const STATUS_FAILED: &str = "Could not load lyrics";
 const STATUS_INSTRUMENTAL: &str = "Instrumental";
 
 struct LineLayout {
@@ -222,6 +223,23 @@ pub(super) fn reset() {
     }
 }
 
+/// Whether 60 fps updates are needed: either a slide/fade transition is still
+/// settling (even while paused), or word-synced/line-synced lyrics are ready
+/// while playback is running.
+fn animation_needed(is_ready: bool, playing: bool, has_transition: bool) -> bool {
+    has_transition || (is_ready && playing)
+}
+
+/// Reports whether the lyric area currently needs 60 fps refresh ticks.
+pub(super) fn needs_animation(playing: bool) -> bool {
+    let guard = lock_or_recover(&LYRIC);
+    let Some(ui) = guard.as_ref() else {
+        return false;
+    };
+    let is_ready = matches!(&*ui.status, LyricsStatus::Ready(_));
+    animation_needed(is_ready, playing, ui.transition.is_some())
+}
+
 /// Advances the sweep, dots, marquee, and transitions for the current clock.
 pub(super) fn refresh(elapsed: Option<f64>, duration: f64, now: Instant) {
     let mut guard = lock_or_recover(&LYRIC);
@@ -248,6 +266,10 @@ pub(super) fn refresh(elapsed: Option<f64>, duration: f64, now: Instant) {
             LyricsStatus::Unavailable => {
                 hide_all_slots(ui);
                 show_status_label(ui, STATUS_UNAVAILABLE);
+            }
+            LyricsStatus::Failed => {
+                hide_all_slots(ui);
+                show_status_label(ui, STATUS_FAILED);
             }
             LyricsStatus::Idle => {
                 hide_all_slots(ui);
@@ -413,5 +435,20 @@ unsafe fn hide_status_label(ui: &mut LyricUi) {
     if !ui.status_hidden {
         set_hidden(ui.panel.status_label, true);
         ui.status_hidden = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::animation_needed;
+
+    #[test]
+    fn animation_runs_for_playing_lyrics_or_an_unfinished_transition() {
+        assert!(animation_needed(true, true, false));
+        assert!(animation_needed(false, false, true));
+        assert!(animation_needed(false, true, true));
+        assert!(!animation_needed(true, false, false));
+        assert!(!animation_needed(false, true, false));
+        assert!(!animation_needed(false, false, false));
     }
 }

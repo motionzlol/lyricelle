@@ -2,21 +2,24 @@
 //!
 //! Successful lookups (`Ready` and `Instrumental`) are written to
 //! `~/Library/Caches/lyricelle/lyrics/` as one small binary file per track key.
-//! The format is versioned and validated on read; anything unexpected is
-//! treated as a cache miss so corrupt or stale entries can never break playback.
+//! Each entry records when it was fetched and which provider supplied it, so
+//! line-synced entries can be revalidated later. The format is versioned and
+//! validated on read; anything unexpected is treated as a cache miss so corrupt
+//! or stale entries can never break playback.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::model::{LyricLine, LyricWord, Lyrics};
 use super::service::LyricsStatus;
 
-const MAGIC: &[u8; 9] = b"LYRCACHE1";
+const MAGIC: &[u8; 9] = b"LYRCACHE2";
 const TAG_READY: u8 = 0;
 const TAG_INSTRUMENTAL: u8 = 1;
 const MAX_KEY_BYTES: usize = 4096;
+const MAX_SOURCE_BYTES: usize = 64;
 const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_LINES: usize = 10_000;
 const MAX_WORDS_PER_LINE: usize = 10_000;
@@ -24,6 +27,15 @@ const MAX_TEXT_BYTES: usize = 64 * 1024;
 const MAX_DISK_ENTRIES: usize = 256;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// A persisted lyric entry plus the metadata needed to decide whether it
+/// should be refreshed.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct CachedEntry {
+    pub(crate) status: LyricsStatus,
+    pub(crate) fetched_at: SystemTime,
+    pub(crate) source: Option<String>,
+}
 
 /// Directory that holds persisted lyric entries, when a home directory is known.
 fn cache_dir() -> Option<PathBuf> {
@@ -40,8 +52,8 @@ fn cache_dir() -> Option<PathBuf> {
     )
 }
 
-/// Returns a previously stored status for `key`, if the cache has a valid entry.
-pub(crate) fn load(key: &str) -> Option<LyricsStatus> {
+/// Returns a previously stored entry for `key`, if the cache has a valid entry.
+pub(crate) fn load(key: &str) -> Option<CachedEntry> {
     let dir = cache_dir()?;
     load_from(&dir, key)
 }
@@ -49,14 +61,19 @@ pub(crate) fn load(key: &str) -> Option<LyricsStatus> {
 /// Persists `status` for `key`. Only `Ready` and `Instrumental` are stored;
 /// transient statuses are ignored. Failures are silent (the cache is an
 /// optimization, never a requirement).
-pub(crate) fn store(key: &str, status: &LyricsStatus) {
+pub(crate) fn store(
+    key: &str,
+    status: &LyricsStatus,
+    source: Option<&str>,
+    fetched_at: SystemTime,
+) {
     let Some(dir) = cache_dir() else {
         return;
     };
-    store_in(&dir, key, status);
+    store_in(&dir, key, status, source, fetched_at);
 }
 
-fn load_from(dir: &Path, key: &str) -> Option<LyricsStatus> {
+fn load_from(dir: &Path, key: &str) -> Option<CachedEntry> {
     let path = entry_path(dir, key);
     let metadata = fs::metadata(&path).ok()?;
     if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES {
@@ -66,8 +83,14 @@ fn load_from(dir: &Path, key: &str) -> Option<LyricsStatus> {
     decode_entry(key, &bytes)
 }
 
-fn store_in(dir: &Path, key: &str, status: &LyricsStatus) {
-    let Some(bytes) = encode_entry(key, status) else {
+fn store_in(
+    dir: &Path,
+    key: &str,
+    status: &LyricsStatus,
+    source: Option<&str>,
+    fetched_at: SystemTime,
+) {
+    let Some(bytes) = encode_entry(key, status, source, fetched_at) else {
         return;
     };
     if bytes.len() as u64 > MAX_FILE_BYTES || fs::create_dir_all(dir).is_err() {
@@ -136,15 +159,30 @@ fn hash_key(key: &str) -> u64 {
     hash
 }
 
-fn encode_entry(key: &str, status: &LyricsStatus) -> Option<Vec<u8>> {
+fn encode_entry(
+    key: &str,
+    status: &LyricsStatus,
+    source: Option<&str>,
+    fetched_at: SystemTime,
+) -> Option<Vec<u8>> {
     if key.is_empty() || key.len() > MAX_KEY_BYTES {
         return None;
     }
+    let source = source.filter(|name| !name.is_empty()).unwrap_or("");
+    if source.len() > MAX_SOURCE_BYTES {
+        return None;
+    }
+    let fetched_secs = fetched_at.duration_since(UNIX_EPOCH).ok()?.as_secs();
     let key_len = u32::try_from(key.len()).ok()?;
+    let source_len = u16::try_from(source.len()).ok()?;
+
     let mut out = Vec::new();
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(&key_len.to_le_bytes());
     out.extend_from_slice(key.as_bytes());
+    out.extend_from_slice(&fetched_secs.to_le_bytes());
+    out.extend_from_slice(&source_len.to_le_bytes());
+    out.extend_from_slice(source.as_bytes());
 
     match status {
         LyricsStatus::Instrumental => out.push(TAG_INSTRUMENTAL),
@@ -211,6 +249,10 @@ impl<'a> Reader<'a> {
         self.take(1)?.first().copied()
     }
 
+    fn u16(&mut self) -> Option<u16> {
+        Some(u16::from_le_bytes(self.take(2)?.try_into().ok()?))
+    }
+
     fn u32(&mut self) -> Option<u32> {
         Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
     }
@@ -229,7 +271,7 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn decode_entry(expected_key: &str, bytes: &[u8]) -> Option<LyricsStatus> {
+fn decode_entry(expected_key: &str, bytes: &[u8]) -> Option<CachedEntry> {
     let mut reader = Reader { bytes, offset: 0 };
     if reader.take(MAGIC.len())? != MAGIC {
         return None;
@@ -242,6 +284,21 @@ fn decode_entry(expected_key: &str, bytes: &[u8]) -> Option<LyricsStatus> {
     if key != expected_key {
         return None;
     }
+    let fetched_secs = reader.u64()?;
+    let fetched_at = UNIX_EPOCH.checked_add(Duration::from_secs(fetched_secs))?;
+    let source_len = reader.u16()? as usize;
+    if source_len > MAX_SOURCE_BYTES {
+        return None;
+    }
+    let source = if source_len == 0 {
+        None
+    } else {
+        Some(
+            std::str::from_utf8(reader.take(source_len)?)
+                .ok()?
+                .to_owned(),
+        )
+    };
 
     let status = match reader.u8()? {
         TAG_INSTRUMENTAL => LyricsStatus::Instrumental,
@@ -299,7 +356,11 @@ fn decode_entry(expected_key: &str, bytes: &[u8]) -> Option<LyricsStatus> {
         }
         _ => return None,
     };
-    reader.is_finished().then_some(status)
+    reader.is_finished().then_some(CachedEntry {
+        status,
+        fetched_at,
+        source,
+    })
 }
 
 #[cfg(test)]
@@ -309,10 +370,11 @@ mod tests {
     use crate::lyrics::service::LyricsStatus;
     use std::fs;
     use std::path::PathBuf;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    fn sample_lyrics() -> Lyrics {
+    fn sample_lyrics(word_synced: bool) -> Lyrics {
         Lyrics {
-            word_synced: true,
+            word_synced,
             lines: vec![LyricLine {
                 text: "hello world".into(),
                 start: 1.5,
@@ -335,6 +397,10 @@ mod tests {
         }
     }
 
+    fn fetched_at() -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(1_700_000_000)
+    }
+
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "lyricelle-cache-test-{}-{name}",
@@ -346,38 +412,67 @@ mod tests {
     }
 
     #[test]
-    fn roundtrips_word_synced_lyrics() {
+    fn roundtrips_word_synced_lyrics_with_metadata() {
         let key = "hello\u{1f}world\u{1f}album\u{1f}200";
-        let status = LyricsStatus::Ready(sample_lyrics());
-        let encoded = encode_entry(key, &status).unwrap();
-        assert_eq!(decode_entry(key, &encoded), Some(status));
+        let status = LyricsStatus::Ready(sample_lyrics(true));
+        let encoded = encode_entry(key, &status, Some("lrc.red"), fetched_at()).unwrap();
+        let decoded = decode_entry(key, &encoded).unwrap();
+        assert_eq!(decoded.status, status);
+        assert_eq!(decoded.fetched_at, fetched_at());
+        assert_eq!(decoded.source.as_deref(), Some("lrc.red"));
+    }
+
+    #[test]
+    fn roundtrips_line_synced_entries_for_later_upgrades() {
+        let key = "track";
+        let status = LyricsStatus::Ready(sample_lyrics(false));
+        let encoded = encode_entry(key, &status, Some("LRCLIB"), fetched_at()).unwrap();
+        let decoded = decode_entry(key, &encoded).unwrap();
+        assert!(matches!(decoded.status, LyricsStatus::Ready(ref l) if !l.word_synced));
+        assert_eq!(decoded.fetched_at, fetched_at());
+        assert_eq!(decoded.source.as_deref(), Some("LRCLIB"));
+
+        let encoded = encode_entry(key, &status, None, fetched_at()).unwrap();
+        assert_eq!(decode_entry(key, &encoded).unwrap().source, None);
     }
 
     #[test]
     fn roundtrips_instrumental() {
         let key = "track";
-        let encoded = encode_entry(key, &LyricsStatus::Instrumental).unwrap();
-        assert_eq!(
-            decode_entry(key, &encoded),
-            Some(LyricsStatus::Instrumental)
-        );
+        let encoded = encode_entry(key, &LyricsStatus::Instrumental, None, fetched_at()).unwrap();
+        let decoded = decode_entry(key, &encoded).unwrap();
+        assert_eq!(decoded.status, LyricsStatus::Instrumental);
+        assert_eq!(decoded.source, None);
     }
 
     #[test]
     fn skips_transient_statuses() {
-        assert!(encode_entry("key", &LyricsStatus::Idle).is_none());
-        assert!(encode_entry("key", &LyricsStatus::Loading).is_none());
-        assert!(encode_entry("key", &LyricsStatus::Unavailable).is_none());
-        assert!(encode_entry("", &LyricsStatus::Instrumental).is_none());
+        assert!(encode_entry("key", &LyricsStatus::Idle, None, fetched_at()).is_none());
+        assert!(encode_entry("key", &LyricsStatus::Loading, None, fetched_at()).is_none());
+        assert!(encode_entry("key", &LyricsStatus::Unavailable, None, fetched_at()).is_none());
+        assert!(encode_entry("key", &LyricsStatus::Failed, None, fetched_at()).is_none());
+        assert!(encode_entry("", &LyricsStatus::Instrumental, None, fetched_at()).is_none());
+        assert!(encode_entry(
+            "key",
+            &LyricsStatus::Instrumental,
+            Some(&"x".repeat(65)),
+            fetched_at()
+        )
+        .is_none());
     }
 
     #[test]
     fn rejects_wrong_key_truncation_and_garbage() {
         let key = "key";
-        let encoded = encode_entry(key, &LyricsStatus::Instrumental).unwrap();
+        let encoded = encode_entry(key, &LyricsStatus::Instrumental, None, fetched_at()).unwrap();
         assert!(decode_entry("other", &encoded).is_none());
         assert!(decode_entry(key, &encoded[..encoded.len() - 1]).is_none());
         assert!(decode_entry(key, b"not a cache entry").is_none());
+
+        let mut old_format = encoded.clone();
+        old_format[..9].copy_from_slice(b"LYRCACHE1");
+        assert!(decode_entry(key, &old_format).is_none());
+
         let mut trailing = encoded.clone();
         trailing.push(0);
         assert!(decode_entry(key, &trailing).is_none());
@@ -386,21 +481,21 @@ mod tests {
     #[test]
     fn rejects_invalid_timing_and_ranges() {
         let key = "key";
-        let mut bad = sample_lyrics();
+        let mut bad = sample_lyrics(true);
         bad.lines[0].words[0].end = f64::NAN;
-        assert!(encode_entry(key, &LyricsStatus::Ready(bad)).is_none());
+        assert!(encode_entry(key, &LyricsStatus::Ready(bad), None, fetched_at()).is_none());
 
-        let mut bad = sample_lyrics();
+        let mut bad = sample_lyrics(true);
         bad.lines[0].words[0].char_end = 99;
-        assert!(encode_entry(key, &LyricsStatus::Ready(bad)).is_none());
+        assert!(encode_entry(key, &LyricsStatus::Ready(bad), None, fetched_at()).is_none());
 
-        let mut bad = sample_lyrics();
+        let mut bad = sample_lyrics(true);
         bad.lines[0].end = 0.5;
-        assert!(encode_entry(key, &LyricsStatus::Ready(bad)).is_none());
+        assert!(encode_entry(key, &LyricsStatus::Ready(bad), None, fetched_at()).is_none());
 
-        let mut bad = sample_lyrics();
+        let mut bad = sample_lyrics(true);
         bad.lines[0].words[0].start = f64::INFINITY;
-        assert!(encode_entry(key, &LyricsStatus::Ready(bad)).is_none());
+        assert!(encode_entry(key, &LyricsStatus::Ready(bad), None, fetched_at()).is_none());
     }
 
     #[test]
@@ -439,9 +534,12 @@ mod tests {
     fn stores_and_loads_from_disk() {
         let dir = temp_dir("disk");
         let key = "hello\u{1f}world\u{1f}album\u{1f}200";
-        let status = LyricsStatus::Ready(sample_lyrics());
-        store_in(&dir, key, &status);
-        assert_eq!(load_from(&dir, key), Some(status));
+        let status = LyricsStatus::Ready(sample_lyrics(false));
+        store_in(&dir, key, &status, Some("LRCLIB"), fetched_at());
+        let loaded = load_from(&dir, key).unwrap();
+        assert_eq!(loaded.status, status);
+        assert_eq!(loaded.fetched_at, fetched_at());
+        assert_eq!(loaded.source.as_deref(), Some("LRCLIB"));
         assert_eq!(load_from(&dir, "missing"), None);
         let _ = fs::remove_dir_all(&dir);
     }

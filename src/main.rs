@@ -10,6 +10,7 @@ compile_error!("Lyricelle only supports macOS.");
 mod app;
 mod config;
 mod lyrics;
+mod menubar;
 mod now_playing;
 mod objc;
 mod signals;

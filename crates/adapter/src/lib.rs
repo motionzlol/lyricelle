@@ -39,7 +39,7 @@ use std::io;
 use std::time::{Duration, Instant};
 
 use commands::spawn_command_reader;
-use mediaremote::{create_semaphore, media_remote, query_snapshot};
+use mediaremote::{media_remote, query_inbox, query_snapshot};
 use protocol::{timing_needs_update, write_metadata_frame, write_timing_frame};
 use snapshot::{Snapshot, Timing};
 
@@ -51,15 +51,13 @@ const POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// Called from Perl as an XSUB with no arguments; stdout must be writable.
 #[no_mangle]
 pub unsafe extern "C" fn lyricelle_adapter_get() {
-    let Some(semaphore) = create_semaphore() else {
-        return;
-    };
+    let inbox = query_inbox();
     if media_remote().is_none() {
         eprintln!("lyricelle adapter: MediaRemote is unavailable");
         return;
     }
 
-    let snapshot = query_snapshot(semaphore);
+    let snapshot = query_snapshot(inbox).unwrap_or_default();
     let stdout = io::stdout();
     let mut out = stdout.lock();
     let _ = write_metadata_frame(&mut out, &snapshot);
@@ -73,9 +71,7 @@ pub unsafe extern "C" fn lyricelle_adapter_get() {
 /// Called from Perl as an XSUB with no arguments.
 #[no_mangle]
 pub unsafe extern "C" fn lyricelle_adapter_stream() {
-    let Some(semaphore) = create_semaphore() else {
-        return;
-    };
+    let inbox = query_inbox();
     if media_remote().is_none() {
         eprintln!("lyricelle adapter: MediaRemote is unavailable");
         return;
@@ -88,7 +84,12 @@ pub unsafe extern "C" fn lyricelle_adapter_stream() {
     let mut last_timing: Option<(Timing, Instant)> = None;
 
     loop {
-        let snapshot = query_snapshot(semaphore);
+        let Some(snapshot) = query_snapshot(inbox) else {
+            // A slow reply timed out; keep the previous snapshot rather than
+            // emitting an empty track that clears playback and lyrics.
+            std::thread::sleep(POLL_INTERVAL);
+            continue;
+        };
         let metadata_changed = last_metadata
             .as_ref()
             .is_none_or(|previous| previous.metadata_differs(&snapshot));

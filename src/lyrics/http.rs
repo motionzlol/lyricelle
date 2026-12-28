@@ -3,7 +3,47 @@
 //! The app has no third-party dependencies and does not link a TLS stack; curl
 //! is part of macOS and gives us HTTPS, redirects, and timeouts in one place.
 
-use std::process::Command;
+use std::io::{self, Read};
+use std::process::{Command, ExitStatus, Stdio};
+use std::thread;
+
+/// Extra bytes allowed beyond `max_bytes` for curl's `--write-out` suffix.
+const WRITE_OUT_SLACK_BYTES: usize = 4096;
+const MAX_STDERR_BYTES: u64 = 16 * 1024;
+
+enum ReadOutcome {
+    Complete(Vec<u8>),
+    TooLarge,
+    Io(io::Error),
+}
+
+/// Reads `reader` to EOF, failing as soon as more than `limit` bytes arrive.
+fn read_up_to(reader: &mut impl Read, limit: usize) -> ReadOutcome {
+    let mut collected = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => return ReadOutcome::Complete(collected),
+            Ok(read) => {
+                if collected.len().saturating_add(read) > limit {
+                    return ReadOutcome::TooLarge;
+                }
+                collected.extend_from_slice(&chunk[..read]);
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return ReadOutcome::Io(error),
+        }
+    }
+}
+
+fn curl_error(status: ExitStatus, stderr: &[u8]) -> String {
+    let message = String::from_utf8_lossy(stderr).trim().to_owned();
+    if message.is_empty() {
+        format!("curl failed with {status}")
+    } else {
+        message
+    }
+}
 
 pub(crate) struct HttpResponse {
     pub(crate) status: u16,
@@ -32,10 +72,12 @@ pub(crate) fn get(
     max_bytes: usize,
     timeout_secs: u64,
 ) -> Result<HttpResponse, String> {
-    let output = Command::new("/usr/bin/curl")
+    let mut child = Command::new("/usr/bin/curl")
         .arg("--silent")
         .arg("--show-error")
         .arg("--location")
+        .arg("--proto-redir")
+        .arg("=https")
         .arg("--connect-timeout")
         .arg("5")
         .arg("--max-time")
@@ -49,19 +91,64 @@ pub(crate) fn get(
         .arg("--write-out")
         .arg("\n%{http_code}\n%header{retry-after}")
         .arg(url)
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|error| format!("could not run curl: {error}"))?;
 
-    if !output.status.success() {
-        let message = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        return Err(if message.is_empty() {
-            format!("curl failed with {}", output.status)
-        } else {
-            message
-        });
+    let stderr = child.stderr.take();
+    let stderr_reader =
+        match thread::Builder::new()
+            .name("curl-stderr".to_owned())
+            .spawn(move || {
+                let mut collected = Vec::new();
+                if let Some(stderr) = stderr {
+                    let _ = stderr.take(MAX_STDERR_BYTES).read_to_end(&mut collected);
+                }
+                collected
+            }) {
+            Ok(handle) => handle,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("could not start the curl stderr reader: {error}"));
+            }
+        };
+
+    // Curl before 8.4 ignores --max-filesize for unknown-length responses, so
+    // enforce the cap while streaming instead of buffering everything first.
+    let limit = max_bytes.saturating_add(WRITE_OUT_SLACK_BYTES);
+    let read_outcome = match child.stdout.take() {
+        Some(mut stdout) => read_up_to(&mut stdout, limit),
+        None => ReadOutcome::Io(io::Error::other("curl has no stdout pipe")),
+    };
+
+    let stdout = match read_outcome {
+        ReadOutcome::Complete(bytes) => bytes,
+        ReadOutcome::TooLarge => {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stderr_reader.join();
+            return Err("response is larger than the allowed limit".into());
+        }
+        ReadOutcome::Io(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stderr_reader.join();
+            return Err(format!("could not read curl output: {error}"));
+        }
+    };
+
+    let status = child
+        .wait()
+        .map_err(|error| format!("could not wait for curl: {error}"))?;
+    let stderr = stderr_reader.join().unwrap_or_default();
+    if !status.success() {
+        return Err(curl_error(status, &stderr));
     }
 
-    let Some((status, retry_after, body)) = split_write_out(&output.stdout) else {
+    let Some((status, retry_after, body)) = split_write_out(&stdout) else {
         return Err("curl response is missing its status code".into());
     };
     if body.len() > max_bytes {
@@ -94,7 +181,28 @@ pub(crate) fn encode_component(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{encode_component, split_write_out};
+    use super::{encode_component, read_up_to, split_write_out, ReadOutcome};
+    use std::io::Cursor;
+
+    #[test]
+    fn read_up_to_accepts_data_at_the_limit_and_rejects_more() {
+        assert!(matches!(
+            read_up_to(&mut Cursor::new(b"hello".to_vec()), 5),
+            ReadOutcome::Complete(ref bytes) if bytes == b"hello"
+        ));
+        assert!(matches!(
+            read_up_to(&mut Cursor::new(b"hello".to_vec()), 4),
+            ReadOutcome::TooLarge
+        ));
+        assert!(matches!(
+            read_up_to(&mut Cursor::new(Vec::new()), 0),
+            ReadOutcome::Complete(ref bytes) if bytes.is_empty()
+        ));
+        assert!(matches!(
+            read_up_to(&mut Cursor::new(b"x".repeat(20_000)), 16_384),
+            ReadOutcome::TooLarge
+        ));
+    }
 
     #[test]
     fn encodes_query_components() {
