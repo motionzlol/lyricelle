@@ -614,6 +614,34 @@ mod tests {
     }
 
     #[test]
+    fn ttml_combines_multiple_background_spans_in_time_order() {
+        let xml = r#"<tt><body><p begin="1.000" end="4.000"><span begin="1.000" end="2.000">Lead</span> <span ttm:role="x-bg"><span begin="3.000" end="3.500">(yeah)</span></span> <span ttm:role="x-bg"><span begin="2.000" end="2.500">(ooh)</span></span></p></body></tt>"#;
+        let lyrics = parse_ttml(xml, true).unwrap();
+        let line = &lyrics.lines[0];
+        assert_eq!(line.text, "Lead");
+        let backing = line.backing.as_ref().expect("backing vocal lane");
+        assert_eq!(backing.text, "(ooh) (yeah)");
+        assert_eq!(backing.words.len(), 2);
+        assert_eq!(backing.words[0].start, 2.0);
+        assert_eq!(backing.words[0].end, 2.5);
+        assert_eq!(backing.words[1].start, 3.0);
+        assert_eq!(backing.words[1].end, 3.5);
+    }
+
+    #[test]
+    fn ttml_backing_only_paragraph_is_promoted_to_a_lead_line() {
+        let xml = r#"<tt><body><p begin="2.000" end="3.000"><span ttm:role="x-bg"><span begin="2.200" end="2.800">(ooh)</span></span></p></body></tt>"#;
+        let lyrics = parse_ttml(xml, true).unwrap();
+        assert_eq!(lyrics.lines.len(), 1);
+        let line = &lyrics.lines[0];
+        assert_eq!(line.text, "(ooh)");
+        assert_eq!(line.words.len(), 1);
+        assert_eq!(line.words[0].start, 2.2);
+        assert_eq!(line.words[0].end, 2.8);
+        assert!(line.backing.is_none());
+    }
+
+    #[test]
     fn ttml_concatenates_syllable_spans_without_spaces() {
         let xml = r#"<tt><body><p begin="0.000" end="2.000"><span begin="0.000" end="0.500">fan</span><span begin="0.500" end="0.900">ta</span><span begin="0.900" end="1.500">sy</span></p></body></tt>"#;
         let lyrics = parse_ttml(xml, true).unwrap();

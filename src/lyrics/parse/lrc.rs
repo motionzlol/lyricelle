@@ -223,6 +223,31 @@ mod tests {
     }
 
     #[test]
+    fn splits_backing_when_a_word_starts_with_leading_whitespace() {
+        let lrc = "[00:10.00]<00:10.00>Hello <00:10.50> (ooh <00:11.00>yeah<00:12.00>)\n";
+        let lyrics = parse_lrc(lrc).unwrap();
+        let line = &lyrics.lines[0];
+        assert_eq!(line.text, "Hello");
+        assert_eq!(line.words.len(), 1);
+        let backing = line.backing.as_ref().expect("backing vocal lane");
+        assert_eq!(backing.text, "(ooh yeah)");
+        assert_eq!(backing.words.len(), 3);
+        assert_eq!(backing.words[0].start, 10.5);
+        assert_eq!(backing.words[0].end, 11.0);
+    }
+
+    #[test]
+    fn splits_trailing_bracket_backing_too() {
+        let lrc = "[00:10.00]<00:10.00>Hello <00:11.00>[ooh <00:12.00>yeah<00:13.00>]\n";
+        let lyrics = parse_lrc(lrc).unwrap();
+        let line = &lyrics.lines[0];
+        assert_eq!(line.text, "Hello");
+        let backing = line.backing.as_ref().expect("backing vocal lane");
+        assert_eq!(backing.text, "[ooh yeah]");
+        assert_eq!(backing.words.len(), 3);
+    }
+
+    #[test]
     fn plain_lrc_lines_stay_line_synced() {
         let lyrics = parse_lrc("[00:10.00]Hello world\n[00:12.00]Again\n").unwrap();
         assert!(!lyrics.word_synced);

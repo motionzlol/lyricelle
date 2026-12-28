@@ -380,11 +380,13 @@ are dropped. Backing vocals are separated from the lead:
 
 - TTML `x-bg` phrases become backing phrases on their line and never extend the
   lead's `end`. A word-timed lead with backing is also capped to its own final
-  lead word so a stretched `<p>` end cannot delay or swallow the next line.
-- Enhanced LRC or Lyricsfile word fragments with a trailing parenthetical
-  phrase (for example `Hello (ooh yeah)`) split at the matching `(` when word
-  boundaries are clean, leaving the lead text in `text` and the parenthetical
-  in `backing`.
+  lead word so a stretched `<p>` end cannot delay or swallow the next line. A
+  backing-only `<p>` is promoted to a lead line instead of being discarded.
+- Enhanced LRC or Lyricsfile word fragments with a trailing parenthetical or
+  bracketed phrase (for example `Hello (ooh yeah)`) split at the matching `(`
+  or `[` when word boundaries are clean (a word that only carries leading
+  whitespace before the bracket still splits), leaving the lead text in `text`
+  and the backing phrase in `backing`.
 - Remaining overlapping lines are attached as backing when the next line starts
   before the lead ends and is parenthesized or contained within it (tolerance
   0.75 s, or 1.5 s for parenthesized lines). Unparenthesized backing text is
@@ -396,12 +398,14 @@ are dropped. Backing vocals are separated from the lead:
 The adapter's metadata/timing frame for a track arrives together, so the
 duration is already available when lyrics are requested.
 
-**Active line, dots, and sweep.** `Lyrics::line_entry(i)` is
-`lines[i].start - LINE_LEAD`, with `LINE_LEAD = 0.55 s`.
-`active_line(elapsed)` returns the latest line whose entry time has been
-reached (the first line owns the whole intro). A new line always takes over at
-its own entry, even if the previous line's main lyric or backing vocal is still
-sounding; earlier lines never delay it.
+**Active line, dots, and sweep.** With `LINE_LEAD = 0.55 s`, line `i`'s entry
+time is `max(lines[i].start - LINE_LEAD, max end of earlier lead lines)`, except
+when the new line starts while an earlier lead line is still playing
+(`previous lead end > lines[i].start`): then the new line preempts it at
+`lines[i].start - LINE_LEAD`. `active_line(elapsed)` returns the latest line
+whose entry time has been reached (the first line owns the whole intro). Backing
+tails never delay the next line, and normal non-overlapping lines still hand off
+without cutting the previous line's final word short.
 
 `LyricLine::tail_end()` is `max(end, backing.end)` and is used for gap/dots
 decisions only. `active_content(elapsed, duration)` maps the position to

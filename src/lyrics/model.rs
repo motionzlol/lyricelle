@@ -79,27 +79,46 @@ pub(crate) enum ActiveContent {
 }
 
 impl Lyrics {
-    /// Playback time at which line `index` takes over the display: `LINE_LEAD`
-    /// seconds before its first word. A newly starting line always wins, even
-    /// if the previous lead line or its backing vocal is still sounding.
+    /// Entry time for line `index`, given the latest end among earlier lines.
+    /// Normally the lead-in is `LINE_LEAD` seconds before the line starts, but
+    /// it never cuts an earlier lead line short. When a new line actually
+    /// overlaps a still-playing earlier lead (it starts before that lead ends),
+    /// the new line preempts it at the new line's own lead-in instead.
+    fn entry_for(index: usize, start: f64, previous_end: f64) -> f64 {
+        let lead_in = start - LINE_LEAD;
+        if index == 0 || previous_end > start {
+            lead_in
+        } else {
+            lead_in.max(previous_end)
+        }
+    }
+
+    /// Playback time at which line `index` takes over the display.
     fn line_entry(&self, index: usize) -> f64 {
-        self.lines[index].start - LINE_LEAD
+        let start = self.lines[index].start;
+        let previous_end = self.lines[..index]
+            .iter()
+            .map(|line| line.end)
+            .fold(0.0, f64::max);
+        Self::entry_for(index, start, previous_end)
     }
 
     /// Index of the line that owns `elapsed` seconds, ignoring dot breaks.
-    /// A new line takes over at its own entry time, whether or not an earlier
-    /// line (lead or backing) is still playing.
+    /// A new line preempts an earlier line whose lead is still playing when
+    /// the new line starts; otherwise lead lines hand off without cutting the
+    /// previous line's final word short.
     pub(crate) fn active_line(&self, elapsed: f64) -> Option<usize> {
         if self.lines.is_empty() || !elapsed.is_finite() {
             return None;
         }
         let mut current = None;
+        let mut previous_end = 0.0f64;
         for (index, line) in self.lines.iter().enumerate() {
-            if index == 0 || elapsed >= line.start - LINE_LEAD {
+            let entry = Self::entry_for(index, line.start, previous_end);
+            if index == 0 || elapsed >= entry {
                 current = Some(index);
-            } else {
-                break;
             }
+            previous_end = previous_end.max(line.end);
         }
         current
     }
@@ -250,18 +269,19 @@ mod tests {
     }
 
     #[test]
-    fn new_line_takes_over_at_its_own_entry_even_if_the_previous_line_is_playing() {
+    fn new_line_preempts_only_when_the_previous_lead_is_still_playing() {
         let back_to_back = Lyrics {
             lines: vec![line(10.0, 15.0), line(15.04, 18.0)],
             word_synced: false,
         };
+        // The previous line finished first, so its final word is not cut off.
         assert_eq!(
-            back_to_back.active_content(14.48, 30.0),
+            back_to_back.active_content(14.49, 30.0),
             Some(ActiveContent::Line(0))
         );
         assert_eq!(
-            back_to_back.active_content(15.04 - LINE_LEAD, 30.0),
-            Some(ActiveContent::Line(1))
+            back_to_back.active_content(14.99, 30.0),
+            Some(ActiveContent::Line(0))
         );
         assert_eq!(
             back_to_back.active_content(15.0, 30.0),
@@ -273,11 +293,11 @@ mod tests {
             word_synced: false,
         };
         assert_eq!(
-            short_pause.active_content(14.74, 30.0),
+            short_pause.active_content(14.99, 30.0),
             Some(ActiveContent::Line(0))
         );
         assert_eq!(
-            short_pause.active_content(14.75, 30.0),
+            short_pause.active_content(15.0, 30.0),
             Some(ActiveContent::Line(1))
         );
 
@@ -285,6 +305,8 @@ mod tests {
             lines: vec![line(10.0, 15.0), line(12.0, 14.0)],
             word_synced: false,
         };
+        // The new line starts while the previous lead is still playing, so it
+        // takes over at its own lead-in time.
         assert_eq!(
             overlapping.active_content(11.44, 30.0),
             Some(ActiveContent::Line(0))

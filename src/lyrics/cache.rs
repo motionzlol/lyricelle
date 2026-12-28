@@ -206,6 +206,10 @@ mod tests {
         let encoded = encode_entry(key, &status, Some("lrc.red"), fetched_at()).unwrap();
         let decoded = decode_entry(key, &encoded).unwrap();
         assert_eq!(decoded.status, status);
+        assert!(decode_entry(key, &encoded[..encoded.len() - 1]).is_none());
+        let mut corrupted = encoded.clone();
+        *corrupted.last_mut().unwrap() ^= 0xff;
+        assert!(decode_entry(key, &corrupted).is_none());
 
         let mut bad = sample_lyrics(true);
         bad.lines[0].backing = Some(BackingVocal {

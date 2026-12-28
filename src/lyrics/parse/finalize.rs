@@ -19,6 +19,15 @@ pub(super) fn finalize(raw: Vec<RawLine>, word_synced_hint: bool) -> Result<Lyri
         }
         line.backing = backing;
         prepare_raw_line(&mut line);
+        if line.text.is_empty() && !line.backing.is_empty() {
+            // A backing-only paragraph still has timed content; promote its
+            // first phrase so the line is not discarded.
+            line.backing.sort_by(|a, b| a.start.total_cmp(&b.start));
+            let promoted = line.backing.remove(0);
+            line.text = promoted.text;
+            line.words = promoted.words;
+            line.word_level = promoted.word_level;
+        }
         if line.text.is_empty() || !line.start.is_finite() || line.start < 0.0 {
             continue;
         }

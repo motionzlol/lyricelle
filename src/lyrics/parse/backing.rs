@@ -30,7 +30,7 @@ pub(super) fn split_inline_backing(line: &mut RawLine) {
     }
     loop {
         let chars: Vec<char> = line.text.chars().collect();
-        let Some(open) = trailing_paren_open(&chars) else {
+        let Some(open) = trailing_group_open(&chars) else {
             return;
         };
         if open == 0 {
@@ -40,15 +40,6 @@ pub(super) fn split_inline_backing(line: &mut RawLine) {
         let lead_text = lead_text.trim_end().to_owned();
         let lead_len = lead_text.chars().count();
         if lead_len == 0 {
-            return;
-        }
-        // Only split clean word boundaries; a word spanning the parenthesis
-        // would make the split timing ambiguous.
-        let straddles = line
-            .words
-            .iter()
-            .any(|word| word.char_start < open && word.char_end > open);
-        if straddles {
             return;
         }
         let mut lead_words = Vec::new();
@@ -61,10 +52,25 @@ pub(super) fn split_inline_backing(line: &mut RawLine) {
                     start: word.start,
                     end: word.end,
                 });
-            } else {
+            } else if word.char_end <= open {
                 lead_words.push(RawWord {
                     char_start: word.char_start.min(lead_len),
                     char_end: word.char_end.min(lead_len),
+                    start: word.start,
+                    end: word.end,
+                });
+            } else {
+                // A word can span the opening bracket when it only carries
+                // the whitespace before the backing phrase (for example a
+                // lyric parser starts a word at `" (ooh"`). Anything else is
+                // an ambiguous mid-word split, so leave the line untouched.
+                let prefix = &chars[word.char_start..open.min(chars.len())];
+                if !prefix.iter().all(|character| character.is_whitespace()) {
+                    return;
+                }
+                backing_words.push(RawWord {
+                    char_start: 0,
+                    char_end: word.char_end - open,
                     start: word.start,
                     end: word.end,
                 });
@@ -102,22 +108,23 @@ pub(super) fn split_inline_backing(line: &mut RawLine) {
     }
 }
 
-/// Character index of the opening parenthesis matching a trailing `)`.
-fn trailing_paren_open(chars: &[char]) -> Option<usize> {
-    if chars.last().copied() != Some(')') {
-        return None;
-    }
+/// Character index of the opening bracket matching a trailing `)` or `]`.
+fn trailing_group_open(chars: &[char]) -> Option<usize> {
+    let (open_char, close_char) = match chars.last().copied()? {
+        ')' => ('(', ')'),
+        ']' => ('[', ']'),
+        _ => return None,
+    };
     let mut depth = 0usize;
     for index in (0..chars.len()).rev() {
-        match chars[index] {
-            ')' => depth += 1,
-            '(' => {
-                depth = depth.checked_sub(1)?;
-                if depth == 0 {
-                    return Some(index);
-                }
+        let character = chars[index];
+        if character == close_char {
+            depth += 1;
+        } else if character == open_char {
+            depth = depth.checked_sub(1)?;
+            if depth == 0 {
+                return Some(index);
             }
-            _ => {}
         }
     }
     None
