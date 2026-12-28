@@ -84,9 +84,13 @@ crates/adapter/            separate cdylib loaded by /usr/bin/perl
   `Arc` so the refresh can borrow lyrics while mutating view state.
 - **`lyrics/model.rs`** owns the normalized model (`Lyrics`, `LyricLine`,
   `LyricWord`) and pure timing helpers (`Lyrics::active_line`, `sweep_position`,
-  `dots_progress`). **`lyrics/service.rs`** keeps a generation counter, a
-  per-track cache, and one pending result. A lookup runs on a short-lived
-  `lyrics-fetch` thread; stale results are never published.
+  `dots_progress`). **`lyrics/service.rs`** keeps a generation counter, an
+  in-memory per-track cache, and one pending result. A lookup runs on a
+  short-lived `lyrics-fetch` thread; stale results are never published.
+  **`lyrics/cache.rs`** persists successful results (`Ready` and
+  `Instrumental`) as versioned binary files under
+  `~/Library/Caches/lyricelle/lyrics/`; a disk hit answers immediately without
+  the network, and corrupt entries are treated as misses.
 - **`lyrics/providers/`** implements lrc.red-first lookup (`lrc_red.rs`) with
   LRCLIB fallback (`lrclib.rs`) and the title/artist/duration matcher
   (`matching.rs`). `http.rs` wraps the system `/usr/bin/curl` for HTTPS GETs
@@ -533,6 +537,19 @@ already made it an accessory) but keeps a bare binary usable for development.
 - **Adding a lyrics source.** Extend `lyrics/providers/mod.rs` and normalize
   its output through `lyrics/parse/mod.rs` into `Lyrics`; the service
   generation/cache logic and all Touch Bar rendering stay unchanged.
+
+## Update check
+
+`update.rs` queries `https://api.github.com/repos/motionzlol/lyricelle/releases/latest`
+through the shared curl helper on a background thread at launch. It compares
+the release tag (semver `major.minor.patch`, optional leading `v`, ignoring
+`-pre`/`+build` suffixes) with `CARGO_PKG_VERSION`; only a strictly newer
+version triggers a Notification Center banner via `/usr/bin/osascript`.
+Automatic checks are skipped when `LYRICELLE_NO_UPDATE_CHECK=1` is set or when
+`~/Library/Caches/lyricelle/update-check.stamp` is less than 24 hours old.
+Any network, HTTP, or JSON failure is logged and ignored so the app keeps
+working offline. `--check-update` bypasses the throttle and opt-out, runs the
+check synchronously, prints the result, and exits.
 
 ## Private API risk
 

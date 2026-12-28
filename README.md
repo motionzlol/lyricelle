@@ -59,15 +59,17 @@ Tap to play or pause, swipe right for the next track, swipe left to go back. Swi
 2. Unzip it and drag `Lyricelle.app` into **Applications**
 3. Open it — first launch, allow it under **System Settings → Privacy & Security → Open Anyway**
 
-> Built for Touch Bar MacBooks (Intel and Apple Silicon). Requires an internet connection the first time you play a song so the lyrics can be fetched. Not from the App Store and not affiliated with Apple, lrc.red, or LRCLIB.
+> Built for Touch Bar MacBooks (Intel and Apple Silicon). Requires an internet connection the first time you play a song so the lyrics can be fetched; after that they are cached locally and work offline. Not from the App Store and not affiliated with Apple, lrc.red, or LRCLIB.
 
 ## 🛠 Under the hood
 
 Lyricelle is a **dependency-free Rust app** — no third-party crates. JSON, XML, YAML and LRC parsing are written right in the repo, the Touch Bar views are built with raw Objective-C runtime calls, and lyrics are fetched through the system `curl`.
 
-Lyrics come from community databases: [lrc.red](https://lrc.red) first for word-level timings, falling back to [LRCLIB](https://lrclib.net). Line-only songs still get a smooth sweep; instrumental tracks say *Instrumental*; no synced lyrics? It tells you straight.
+Lyrics come from community databases: [lrc.red](https://lrc.red) first for word-level timings, falling back to [LRCLIB](https://lrclib.net). Line-only songs still get a smooth sweep; instrumental tracks say *Instrumental*; no synced lyrics? It tells you straight. Fetched lyrics are cached on disk under `~/Library/Caches/lyricelle/lyrics/` so replays and previously played songs work without a connection.
 
 It also keeps the Touch Bar awake while the bar is open, so the lyrics don't vanish mid-chorus — and lets it sleep normally once you close it.
+
+On launch, Lyricelle checks GitHub Releases for a newer version in the background (at most once every 24 hours) and shows a notification if one exists. Set `LYRICELLE_NO_UPDATE_CHECK=1` to skip the automatic check. You can run the check manually from a terminal with `Lyricelle --check-update` (or `/Applications/Lyricelle.app/Contents/MacOS/Lyricelle --check-update`).
 
 ### For developers
 
