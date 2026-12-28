@@ -4,7 +4,7 @@
 
 **Karaoke-style lyrics, right on your MacBook's Touch Bar.**
 
-<img src="docs/touchbar.gif" alt="Lyricelle showing Love The Way You Lie by Eminem on a MacBook Touch Bar, with the current lyric line sweeping word by word" width="100%" />
+<img src="docs/touchbar.gif" alt="Lyricelle showing Stressed Out by Twenty One Pilots on a MacBook Touch Bar, with the current lyric line sweeping word by word" width="100%" />
 
 <a href="https://github.com/motionzlol/lyricelle/releases/latest/download/Lyricelle-arm64.zip"><img src="docs/download-arm64.svg" alt="Download for Apple Silicon" height="54" /></a>&nbsp;&nbsp;<a href="https://github.com/motionzlol/lyricelle/releases/latest/download/Lyricelle-intel.zip"><img src="docs/download-intel.svg" alt="Download for Intel" height="54" /></a>
 
