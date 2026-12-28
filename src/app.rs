@@ -30,6 +30,8 @@ static STARTUP_IDLE_TEXT: Mutex<Option<String>> = Mutex::new(None);
 /// Track length from the newest timing frame, used when a track arrives so
 /// lyric matching can use the duration.
 static CURRENT_DURATION: Mutex<f64> = Mutex::new(0.0);
+/// Last observed paused/playing state, for diagnostics.
+static LAST_PAUSED: Mutex<Option<bool>> = Mutex::new(None);
 
 /// Runs the AppKit event loop until the app is asked to terminate.
 ///
@@ -97,10 +99,22 @@ unsafe extern "C" fn on_main_loop_tick(_this: Id, _cmd: objc::Sel, _timer: Id) {
     }
     let update = now_playing::take_update();
     if let Some(sample) = update.timing {
+        let paused = sample.timing.rate < 0.5;
+        let mut last_paused = lock_or_recover(&LAST_PAUSED);
+        if *last_paused != Some(paused) {
+            *last_paused = Some(paused);
+            eprintln!(
+                "{APP_NAME}: playback {} (rate {:.2})",
+                if paused { "paused" } else { "playing" },
+                sample.timing.rate
+            );
+        }
+        drop(last_paused);
         *lock_or_recover(&CURRENT_DURATION) = sample.timing.duration;
         touchbar::set_playback_timing(sample.timing, sample.observed_at);
     }
     if let Some(track) = update.track {
+        eprintln!("{APP_NAME}: track: {} — {}", track.title, track.artist);
         touchbar::set_now_playing(&track);
         let duration = *lock_or_recover(&CURRENT_DURATION);
         match lyrics::request(&track, duration) {
@@ -142,6 +156,7 @@ pub(crate) fn swipe_command(translation_x: f64) -> Option<MediaCommand> {
 }
 
 fn send_media_command(command: MediaCommand) {
+    eprintln!("{APP_NAME}: sending media command: {command:?}");
     if !now_playing::send_command(command) {
         eprintln!("{APP_NAME}: playback helper is not running; command ignored");
     }
