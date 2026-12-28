@@ -21,8 +21,10 @@ main.rs
   │     │     └── frames.rs     metadata/timing frame parser
   │     ├── lyrics/
   │     │     ├── mod.rs        module map and re-exports
-  │     │     ├── model.rs      lyric model, active-line/dot/sweep math
+  │     │     ├── model.rs      lyric model (lead + backing vocal), active-line/dot/sweep math
   │     │     ├── service.rs    worker-thread lookup service, cache, generations
+  │     │     ├── cache.rs      on-disk lyric cache
+  │     │     ├── cache/codec.rs versioned binary cache encoding
   │     │     ├── http.rs       /usr/bin/curl GET helper and percent encoding
   │     │     ├── json.rs       dependency-free JSON reader
   │     │     ├── providers/
@@ -31,7 +33,9 @@ main.rs
   │     │     │     ├── lrclib.rs   LRCLIB get/search and cooldown
   │     │     │     └── matching.rs candidate scoring
   │     │     └── parse/
-  │     │           ├── mod.rs      shared raw model, finalization, backing-vocal merge
+  │     │           ├── mod.rs      shared raw model
+  │     │           ├── finalize.rs raw-to-model finalization and word normalization
+  │     │           ├── backing.rs  inline/overlapping backing-vocal attachment
   │     │           ├── ttml.rs     lrc.red TTML parser
   │     │           ├── lyricsfile.rs Lyricsfile YAML parser
   │     │           └── lrc.rs      enhanced LRC fallback
@@ -45,9 +49,11 @@ main.rs
   │           ├── private.rs    private DFRFoundation / NSTouchBar lookups
   │           └── lyrics/
   │                 ├── mod.rs      lyric state, slot transitions, 60 fps refresh
-  │                 ├── views.rs    lyric/dot AppKit view creation and helpers
-  │                 └── render.rs   slot rendering, clip/marquee math, dot brightness
-  │                 └── objc.rs     raw runtime, AppKit, strings, geometry
+  │                 ├── views.rs    lead/backing lane and dot AppKit view creation
+  │                 ├── render.rs   slot content loading and per-frame rendering
+  │                 ├── lane.rs     lane measurement, clip/marquee math, sweep drawing
+  │                 └── dots.rs     instrumental break geometry and brightness sweep
+  ├── objc.rs               raw runtime, AppKit, strings, geometry
   ├── menubar.rs            menu bar status item and update alert UI (outside the Touch Bar)
   └── (lyrics uses only std + the system curl binary; no third-party crates)
 
@@ -81,13 +87,15 @@ crates/adapter/            separate cdylib loaded by /usr/bin/perl
   Objective-C pointers escape this module tree.
 - **`touchbar/lyrics/`** drives the lyric area inside the gesture surface.
   `mod.rs` owns the two reusable slots, the 60 fps refresh, and slide/fade
-  transitions; `views.rs` builds the slot labels, clipped sweep view, and
-  three dot views; `render.rs` loads line content and computes clip widths,
-  marquee offsets, and dot brightness per frame. `LyricsStatus` is stored in an
-  `Arc` so the refresh can borrow lyrics while mutating view state.
+  transitions; `views.rs` builds each slot's lead and backing-vocal lanes,
+  clipped sweep views, and three dot views; `render.rs` loads line/backing
+  content and chooses one- or two-lane layout per frame; `lane.rs` computes
+  clip widths and marquee offsets and draws a lane; `dots.rs` draws the
+  instrumental break. `LyricsStatus` is stored in an `Arc` so the refresh can
+  borrow lyrics while mutating view state.
 - **`lyrics/model.rs`** owns the normalized model (`Lyrics`, `LyricLine`,
-  `LyricWord`) and pure timing helpers (`Lyrics::active_line`, `sweep_position`,
-  `dots_progress`). **`lyrics/service.rs`** keeps a generation counter, an
+  `BackingVocal`, `LyricWord`) and pure timing helpers (`Lyrics::active_line`,
+  `sweep_position`, `dots_progress`). **`lyrics/service.rs`** keeps a generation counter, an
   in-memory per-track cache, and one pending result. A lookup runs on a
   short-lived `lyrics-fetch` thread; stale results are never published.
   **`lyrics/cache.rs`** persists successful results (`Ready` and
@@ -337,16 +345,19 @@ neither provider yields lyrics or an instrumental flag, the combined status is
 `Failed` when either provider was transient, and `Unavailable` only when both
 gave definitive answers.
 
-**Parsing.** All parsers produce `LyricLine { text, start, end, words }` with
-each word holding a character range and start/end seconds.
+**Parsing.** All parsers produce `LyricLine { text, start, end, words, backing }`
+with each word holding a character range and start/end seconds. `backing` is an
+optional `BackingVocal { text, words }` whose text is parenthesized and whose
+timings are kept separate from the lead line.
 
-- TTML: `<p>` elements become lines, `<span>` elements become timing ranges;
+- TTML: `<p>` elements become lines and `<span>` elements become timing ranges;
   adjacent spans without whitespace between them are syllables of the same
-  displayed word and concatenate naturally. Background-vocal spans
-  (`ttm:role="x-bg"`) are included inline: their inner timed spans become
-  words, while wrapper spans that contain timed children do not duplicate
-  them. XML entities and numeric references are decoded. Line-synced `<p>`
-  text becomes a single synthetic word spanning the line.
+  displayed word and concatenate naturally. Spans with
+  `ttm:role="x-bg"` (and their timed children) build the line's backing vocal
+  instead of being appended to the lead text. A background wrapper that holds
+  timed children does not duplicate them; a timed wrapper with plain text forms
+  one backing word. XML entities and numeric references are decoded.
+  Line-synced `<p>` text becomes a single synthetic word spanning the line.
 - Lyricsfile: the `lines` list is parsed directly (single/double-quoted and
   plain YAML scalars, both lrclib's zero-indent and lrc.red's indented list
   styles). Word fragments are concatenated to form the displayed text and
@@ -365,30 +376,48 @@ After parsing, lines are sorted and trimmed; a line's end prefers its explicit
 end or the final word's own end, then the next line start (last line: +2.5 s),
 so a missing final timestamp never borrows an earlier word's end. Word coverage
 is extended to the first/last character of the line, and empty/invalid entries
-are dropped. Overlapping backing lines are folded into the lead line: when the
-next line overlaps a previous line and is parenthesized or contained within it
-(tolerance 0.75 s, or 1.5 s for parenthesized lines), it is appended as
-` (backing phrase)` in the same font, with its words' character ranges and
-timings shifted accordingly. A parenthesized line that starts slightly before
-its lead is reordered behind the lead. The adapter's metadata/timing frame for
-a track arrives together, so the duration is already available when lyrics
-are requested.
+are dropped. Backing vocals are separated from the lead:
 
-**Active line, dots, and sweep.** `Lyrics::line_entry(i)` is
-`max(lines[i].start - LINE_LEAD, max end of all earlier lines)`, with
-`LINE_LEAD = 0.55 s`. `active_line(elapsed)` returns the latest line whose
-entry time has been reached (the first line owns the whole intro), so a line
-is never preempted before its final word finishes; contiguous lines hand off
-exactly when the previous line ends. `active_content(elapsed, duration)` maps
-the position to `Line(index)` or `Dots { since, until }`:
+- TTML `x-bg` phrases become backing phrases on their line and never extend the
+  lead's `end`. A word-timed lead with backing is also capped to its own final
+  lead word so a stretched `<p>` end cannot delay or swallow the next line. A
+  backing-only `<p>` is promoted to a lead line instead of being discarded.
+- Enhanced LRC or Lyricsfile word fragments with a trailing parenthetical or
+  bracketed phrase (for example `Hello (ooh yeah)`) split at the matching `(`
+  or `[` when word boundaries are clean (a word that only carries leading
+  whitespace before the bracket still splits), leaving the lead text in `text`
+  and the backing phrase in `backing`.
+- Remaining overlapping lines are attached as backing when the next line starts
+  before the lead ends and is parenthesized or contained within it (tolerance
+  0.75 s, or 1.5 s for parenthesized lines). Unparenthesized backing text is
+  wrapped in parentheses, and a parenthesized line that starts slightly before
+  its lead is attached behind it. Multiple backing phrases are joined in time
+  order into one backing lane. Overlapping lines that extend well past the lead
+  (some duets) stay sequential at their entry times.
+
+The adapter's metadata/timing frame for a track arrives together, so the
+duration is already available when lyrics are requested.
+
+**Active line, dots, and sweep.** With `LINE_LEAD = 0.55 s`, line `i`'s entry
+time is `max(lines[i].start - LINE_LEAD, max end of earlier lines)`, except
+when an earlier line is still running at the new line's start
+(`previous end > lines[i].start`): then the new line preempts it exactly at
+`lines[i].start`, never earlier. `active_line(elapsed)` returns the latest line
+whose entry time has been reached (the first line owns the whole intro). Backing
+tails never delay the next line, and normal non-overlapping lines still hand off
+without cutting the previous line's final word short.
+
+`LyricLine::tail_end()` is `max(end, backing.end)` and is used for gap/dots
+decisions only. `active_content(elapsed, duration)` maps the position to
+`Line(index)` or `Dots { since, until }`:
 
 - Intro: if the first line starts at least `DOTS_MIN_GAP` (4 s) in, dots run
   from `0` until the first line's entry, otherwise the first line is shown
   dimmed from the start.
-- Interlude: if `next.start - line.end >= 4 s`, dots run from `line.end` until
+- Interlude: if `next.start - tail_end >= 4 s`, dots run from `tail_end` until
   the next line's entry.
-- Outro: if the track duration leaves at least 4 s after the last line, dots
-  run from `line.end` to the duration (unknown duration uses a 20 s fallback).
+- Outro: if the track duration leaves at least 4 s after `tail_end`, dots run
+  from `tail_end` to the duration (unknown duration uses a 20 s fallback).
 - Anything shorter holds the finished line until its entry time.
 
 Dots fill once and slowly: `dots_progress(since, until, elapsed)` is
@@ -396,28 +425,30 @@ Dots fill once and slowly: `dots_progress(since, until, elapsed)` is
 across the entire silence, freezes when paused, and stays full once complete.
 It never loops.
 
-`sweep_position(line, elapsed)` walks the line's words and returns a
+`sweep_position(line, elapsed)` walks the lead line's words and returns a
 fractional character index: linear across each word, gliding through gaps and
-spaces, resting at the line end. `touchbar::refresh_lyrics` runs at 60 fps
-while the on-demand timer is active,
-adds `LYRIC_SWEEP_LEAD_SECONDS` (0.28 s) to the extrapolated playback position
-to offset Touch Bar render/scanout latency, and passes the track duration for
-the dot-outro decision. Because the wipe uses proportional glyph widths,
-`touchbar/lyrics/render.rs` measures the pixel width of every character prefix when a
-line is loaded. The bright label lives inside a layer-backed clip view whose
-width is `text_x + head_px + 5 pt`, revealing glyph overhang so the end of the
-sweep is not clipped; the label frame itself is 16 pt wider than the measured
-text so AppKit's cell padding never cuts the final glyph. The dim base label
-underneath always shows the whole line. No per-frame text re-layout is needed,
-only clip width, dot colors, alpha, and frame changes inside a
-disabled-action `CATransaction`.
+spaces, resting at the line end. `BackingVocal::sweep_position(elapsed)` runs
+the same math over the backing words, so the backing lane has an independent
+sweep head. `touchbar::refresh_lyrics` runs at 60 fps while the on-demand timer
+is active, adds `LYRIC_SWEEP_LEAD_SECONDS` (0.28 s) to the extrapolated
+playback position to offset Touch Bar render/scanout latency, and passes the
+track duration for the dot-outro decision. Because the wipe uses proportional
+glyph widths, `touchbar/lyrics/lane.rs` measures the pixel width of every
+character prefix when a line is loaded. Each lane's bright label lives inside
+its own layer-backed clip view whose width is `text_x + head_px + 5 pt`,
+revealing glyph overhang so the end of the sweep is not clipped; the label
+frame itself is 16 pt wider than the measured text so AppKit's cell padding
+never cuts the final glyph. The dim base label underneath always shows the
+whole line. No per-frame text re-layout is needed, only clip width, dot
+colors, alpha, and frame changes inside a disabled-action `CATransaction`.
 
-**Line changes and dots.** Two slots alternate, each holding either a line or
-the dot content. At a change, the outgoing content fades out and moves up 8 pt
-during the first 42% of a 0.42 s transition; the incoming content waits until
-30% has elapsed, then fades in while rising 8 pt from below. Seek and rapid
-changes settle on the entering slot and restart from there. When paused, the
-sweep, dots, and clock hold; the wall-clock transition still finishes.
+**Line changes and dots.** Two slots alternate, each holding either a line (and
+its optional backing lane) or the dot content. At a change, the outgoing
+content fades out and moves up 8 pt during the first 42% of a 0.42 s
+transition; the incoming content waits until 30% has elapsed, then fades in
+while rising 8 pt from below. Seek and rapid changes settle on the entering
+slot and restart from there. When paused, the sweep, dots, and clock hold; the
+wall-clock transition still finishes.
 
 For dots, each slot owns three 8 pt round layer-backed views (13 pt apart),
 hidden while a text line is shown. Their brightness follows a soft sweep
@@ -427,10 +458,15 @@ level to white 1.0 with overlapping eased ramps. Nothing is clipped inside a
 dot, so the group reads as one slow sweep rather than three tiny progress
 bars.
 
-**Font, long lines, dynamic area, statuses.** The lyric font is SF Pro semibold
-18 pt in white (100% sung, 36% unsung), single-line, regardless of length.
-`update_now_text_layout` measures the current title and artist strings and
-sizes those labels to `min(text width + 20 pt, 300 pt)` using tail truncation
+**Font, long lines, dynamic area, statuses.** A line without backing uses SF
+Pro semibold 18 pt in white (100% sung, 36% unsung), single-line, in a 24 pt
+frame at y = 3 pt. A line with backing switches the slot to two stacked lanes:
+the lead shrinks to 14 pt semibold in a 16 pt frame at y = 14 pt, and the
+parenthetical backing vocal sits below in an 11 pt semibold 14 pt frame at
+y = 0 pt. Both lanes center or scroll independently using the same 12 pt fit
+margin, 62% sweep focus, and 8 pt end padding. `update_now_text_layout`
+measures the current title and artist strings and sizes those labels to
+`min(text width + 20 pt, 300 pt)` using tail truncation
 (NSLineBreakByTruncatingTail = 4). The lyric area starts at
 `NOW_TEXT_X + max(label widths, 20 pt) + 8 pt` and ends at
 `TIME_LABEL_X - 8 pt`; `lyrics::set_region` moves the slots and status label
@@ -460,19 +496,21 @@ Requesting an empty track cancels pending work and returns `Idle`; `stop()`
 clears state at quit.
 
 `lyrics/cache.rs` writes `Ready` and `Instrumental` entries to
-`~/Library/Caches/lyricelle/lyrics/` in a versioned binary format (`LYRCACHE2`)
-that records the fetch time and provider alongside the lyric payload. A disk
-hit answers immediately without the network. Word-synced lyrics and
-instrumentals are served from disk as-is; a line-synced entry older than 24
-hours is still shown immediately but also starts a background `lyrics-refresh`
-worker. Only a word-synced result replaces the cached lyrics (and updates the
-UI if the track is current); repeated line-synced answers refresh the
-timestamp, and failures leave the cached lyrics intact. `LYRCACHE1` entries are
-treated as misses.
+`~/Library/Caches/lyricelle/lyrics/` in a versioned binary format
+(`LYRCACHE3`, encoded/decoded in `lyrics/cache/codec.rs`) that records the
+fetch time, provider, and optional backing-vocal lane alongside the lyric
+payload. A disk hit answers immediately without the network. Word-synced
+lyrics and instrumentals are served from disk as-is; a line-synced entry older
+than 24 hours is still shown immediately but also starts a background
+`lyrics-refresh` worker. Only a word-synced result replaces the cached lyrics
+(and updates the UI if the track is current); repeated line-synced answers
+refresh the timestamp, and failures leave the cached lyrics intact.
+`LYRCACHE2` and older entries are treated as misses.
 
-**Limits.** The lyric area shows one line (or the dot break) at a time.
-Background vocals marked in TTML or given as overlapping contained lines are
-included inline; overlapping lines that extend well past the lead (some duets)
+**Limits.** The lyric area shows one lead line plus an optional backing-vocal
+lane (or the dot break) at a time. Backing vocals marked in TTML, split from
+inline parentheses, or given as overlapping contained lines keep their own
+text and sweep; overlapping lines that extend well past the lead (some duets)
 are shown sequentially at their entry times instead. Plain unsynced lyrics are
 never shown. Text layout is Latin-oriented; the system font and width
 measurement handle any Unicode text the providers return. lrc.red and LRCLIB

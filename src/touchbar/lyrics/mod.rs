@@ -1,8 +1,11 @@
-//! Lyric area of the Touch Bar: one sweeping line or a three-dot instrumental
-//! break, shown in two alternating slots that cross-fade on content changes.
-//! Each line slot stacks a dim base label and a white label clipped to the
+//! Lyric area of the Touch Bar: one sweeping line (plus an optional second
+//! lane for a parenthetical backing vocal) or a three-dot instrumental break,
+//! shown in two alternating slots that cross-fade on content changes.
+//! Each lane stacks a dim base label and a white label clipped to its own
 //! sweep head.
 
+mod dots;
+mod lane;
 mod render;
 mod views;
 
@@ -14,22 +17,24 @@ use crate::objc::{self, msg, Id};
 use crate::sync::lock_or_recover;
 
 use crate::touchbar::build::set_label_text;
+use lane::LineLayout;
 use render::{ease_out_cubic, load_content, render_slot};
 pub(super) use views::build;
 use views::{begin_layer_transaction, commit_layer_transaction, set_hidden};
 
 const FONT_SIZE: f64 = 18.0;
+const STACKED_LEAD_FONT_SIZE: f64 = 14.0;
+const BACKING_FONT_SIZE: f64 = 11.0;
 const FONT_WEIGHT_SEMIBOLD: f64 = 0.3;
-
-/// Three 13 pt-spaced, 8 pt dots, like Apple Music's instrumental mark.
-const DOT_DIAMETER: f64 = 8.0;
-const DOT_SPACING: f64 = 13.0;
-const DOT_CENTER_Y: f64 = 15.0;
-/// Width of the soft sweep front that brightens the dots, in dot spacings.
-const DOT_FRONT_WIDTH: f64 = 0.62;
 
 const TEXT_Y: f64 = 3.0;
 const TEXT_HEIGHT: f64 = 24.0;
+/// Two-lane mode stacks a compact lead row above a smaller backing-vocal row.
+const STACKED_LEAD_Y: f64 = 14.0;
+const STACKED_LEAD_HEIGHT: f64 = 16.0;
+const BACKING_Y: f64 = 0.0;
+const BACKING_HEIGHT: f64 = 14.0;
+
 const BASE_TEXT_WHITE: f64 = 0.36;
 const BRIGHT_TEXT_WHITE: f64 = 1.0;
 const STATUS_TEXT_WHITE: f64 = 0.42;
@@ -46,52 +51,55 @@ const SLIDE_DISTANCE: f64 = 8.0;
 const EXIT_PORTION: f64 = 0.42;
 const ENTER_DELAY: f64 = 0.30;
 
-/// Fraction of the region left of the sweep head while a long line scrolls.
-const HORIZONTAL_FOCUS: f64 = 0.62;
-const END_PADDING: f64 = 8.0;
-/// Extra label width for AppKit cell padding; without it the last glyph clips.
-const LABEL_EXTRA_WIDTH: f64 = 16.0;
-/// Pixels the bright clip leads the sweep head to avoid clipping glyph overhang.
-const SWEEP_REVEAL_PAD: f64 = 5.0;
-/// Minimum spare width before a line is centered instead of scrolled.
-const FIT_MARGIN: f64 = 12.0;
-const SCROLL_END_SLACK: f64 = 4.0;
-
 const STATUS_LOADING: &str = "Finding lyrics…";
 const STATUS_UNAVAILABLE: &str = "No synced lyrics";
 const STATUS_FAILED: &str = "Could not load lyrics";
 const STATUS_INSTRUMENTAL: &str = "Instrumental";
 
-struct LineLayout {
-    font: Id,
-    width: f64,
-    /// Width of every character prefix (`prefix[0] == 0`).
-    prefix: Vec<f64>,
+#[derive(Clone, Copy)]
+struct LaneUi {
+    base_label: Id,
+    clip_view: Id,
+    bright_label: Id,
 }
 
-// AppKit objects are only used on the main thread; the mutex is for Send.
-unsafe impl Send for LineLayout {}
+unsafe impl Send for LaneUi {}
 
 #[derive(Clone, Copy)]
 struct SlotUi {
     container: Id,
-    base_label: Id,
-    clip_view: Id,
-    bright_label: Id,
+    lead: LaneUi,
+    backing: LaneUi,
     dots: [Id; 3],
 }
 
 unsafe impl Send for SlotUi {}
 
-struct SlotRender {
-    content: Option<ActiveContent>,
+struct LaneRender {
     layout: Option<LineLayout>,
-    hidden: bool,
     clip_hidden: bool,
-    shown_alpha: f64,
-    shown_y: f64,
     shown_x: f64,
     shown_clip: f64,
+}
+
+impl LaneRender {
+    fn new(layout: Option<LineLayout>) -> Self {
+        Self {
+            layout,
+            clip_hidden: true,
+            shown_x: f64::NAN,
+            shown_clip: f64::NAN,
+        }
+    }
+}
+
+struct SlotRender {
+    content: Option<ActiveContent>,
+    lead: LaneRender,
+    backing: LaneRender,
+    hidden: bool,
+    shown_alpha: f64,
+    shown_y: f64,
     shown_dots_center: f64,
     dot_whites: [f64; 3],
 }
@@ -100,16 +108,30 @@ impl SlotRender {
     fn empty() -> Self {
         Self {
             content: None,
-            layout: None,
+            lead: LaneRender::new(None),
+            backing: LaneRender::new(None),
             hidden: true,
-            clip_hidden: true,
             shown_alpha: f64::NAN,
             shown_y: f64::NAN,
-            shown_x: f64::NAN,
-            shown_clip: f64::NAN,
             shown_dots_center: f64::NAN,
             dot_whites: [f64::NAN; 3],
         }
+    }
+
+    fn reset(
+        &mut self,
+        content: ActiveContent,
+        lead: Option<LineLayout>,
+        backing: Option<LineLayout>,
+    ) {
+        self.content = Some(content);
+        self.lead = LaneRender::new(lead);
+        self.backing = LaneRender::new(backing);
+        self.hidden = true;
+        self.shown_alpha = f64::NAN;
+        self.shown_y = f64::NAN;
+        self.shown_dots_center = f64::NAN;
+        self.dot_whites = [f64::NAN; 3];
     }
 }
 
@@ -145,7 +167,6 @@ struct LyricUi {
 
 static LYRIC: Mutex<Option<LyricUi>> = Mutex::new(None);
 
-/// Creates the lyric views inside `surface`.
 /// Moves/resizes the lyric area. Slot frames are relative to the region, so
 /// the next `refresh` re-applies them.
 pub(super) fn set_region(region_x: f64, region_width: f64) {
@@ -161,8 +182,10 @@ pub(super) fn set_region(region_x: f64, region_width: f64) {
     ui.region_x = region_x;
     ui.region_width = region_width;
     for slot in &mut ui.slots {
-        slot.shown_x = f64::NAN;
-        slot.shown_clip = f64::NAN;
+        slot.lead.shown_x = f64::NAN;
+        slot.lead.shown_clip = f64::NAN;
+        slot.backing.shown_x = f64::NAN;
+        slot.backing.shown_clip = f64::NAN;
         slot.shown_y = f64::NAN;
         slot.shown_dots_center = f64::NAN;
     }
@@ -191,7 +214,8 @@ pub(super) fn set_status(status: LyricsStatus) {
     ui.transition = None;
     for slot in &mut ui.slots {
         slot.content = None;
-        slot.layout = None;
+        slot.lead.layout = None;
+        slot.backing.layout = None;
     }
     unsafe {
         begin_layer_transaction();
@@ -213,7 +237,8 @@ pub(super) fn reset() {
     ui.transition = None;
     for slot in &mut ui.slots {
         slot.content = None;
-        slot.layout = None;
+        slot.lead.layout = None;
+        slot.backing.layout = None;
     }
     unsafe {
         begin_layer_transaction();
@@ -401,9 +426,13 @@ unsafe fn hide_slot(ui: &mut LyricUi, slot_index: usize) {
         set_hidden(slot_ui.container, true);
         slot.hidden = true;
     }
-    if !slot.clip_hidden {
-        set_hidden(slot_ui.clip_view, true);
-        slot.clip_hidden = true;
+    if !slot.lead.clip_hidden {
+        set_hidden(slot_ui.lead.clip_view, true);
+        slot.lead.clip_hidden = true;
+    }
+    if !slot.backing.clip_hidden {
+        set_hidden(slot_ui.backing.clip_view, true);
+        slot.backing.clip_hidden = true;
     }
 }
 

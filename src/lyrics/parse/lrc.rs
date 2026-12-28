@@ -46,6 +46,7 @@ pub(crate) fn parse_lrc(text: &str) -> Result<Lyrics, String> {
                     })
                     .collect(),
                 word_level: !words.is_empty(),
+                backing: Vec::new(),
             });
         }
     }
@@ -200,6 +201,50 @@ mod tests {
         assert_eq!(line.words[1].char_end, 11);
         assert_eq!(line.words[1].start, 11.0);
         assert_eq!(line.words[1].end, 12.0);
+    }
+
+    #[test]
+    fn splits_inline_parenthetical_backing_in_enhanced_lrc() {
+        let lrc =
+            "[00:10.00]<00:10.00>Hello <00:10.50>world <00:11.00>(ooh <00:12.00>yeah<00:13.00>)\n";
+        let lyrics = parse_lrc(lrc).unwrap();
+        assert_eq!(lyrics.lines.len(), 1);
+        let line = &lyrics.lines[0];
+        assert_eq!(line.text, "Hello world");
+        assert_eq!(line.words.len(), 2);
+        assert_eq!(line.end, 11.0);
+        let backing = line.backing.as_ref().expect("backing vocal lane");
+        assert_eq!(backing.text, "(ooh yeah)");
+        assert_eq!(backing.words.len(), 3);
+        assert_eq!(backing.words[0].start, 11.0);
+        assert_eq!(backing.words[0].end, 12.0);
+        assert_eq!(backing.words[2].start, 13.0);
+        assert!(line.tail_end() >= 13.0);
+    }
+
+    #[test]
+    fn splits_backing_when_a_word_starts_with_leading_whitespace() {
+        let lrc = "[00:10.00]<00:10.00>Hello <00:10.50> (ooh <00:11.00>yeah<00:12.00>)\n";
+        let lyrics = parse_lrc(lrc).unwrap();
+        let line = &lyrics.lines[0];
+        assert_eq!(line.text, "Hello");
+        assert_eq!(line.words.len(), 1);
+        let backing = line.backing.as_ref().expect("backing vocal lane");
+        assert_eq!(backing.text, "(ooh yeah)");
+        assert_eq!(backing.words.len(), 3);
+        assert_eq!(backing.words[0].start, 10.5);
+        assert_eq!(backing.words[0].end, 11.0);
+    }
+
+    #[test]
+    fn splits_trailing_bracket_backing_too() {
+        let lrc = "[00:10.00]<00:10.00>Hello <00:11.00>[ooh <00:12.00>yeah<00:13.00>]\n";
+        let lyrics = parse_lrc(lrc).unwrap();
+        let line = &lyrics.lines[0];
+        assert_eq!(line.text, "Hello");
+        let backing = line.backing.as_ref().expect("backing vocal lane");
+        assert_eq!(backing.text, "[ooh yeah]");
+        assert_eq!(backing.words.len(), 3);
     }
 
     #[test]
