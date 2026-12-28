@@ -1,0 +1,399 @@
+//! On-disk cache for fetched lyrics.
+//!
+//! Successful lookups (`Ready` and `Instrumental`) are written to
+//! `~/Library/Caches/lyricelle/lyrics/` as one small binary file per track key.
+//! The format is versioned and validated on read; anything unexpected is
+//! treated as a cache miss so corrupt or stale entries can never break playback.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
+
+use super::model::{LyricLine, LyricWord, Lyrics};
+use super::service::LyricsStatus;
+
+const MAGIC: &[u8; 9] = b"LYRCACHE1";
+const TAG_READY: u8 = 0;
+const TAG_INSTRUMENTAL: u8 = 1;
+const MAX_KEY_BYTES: usize = 4096;
+const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_LINES: usize = 10_000;
+const MAX_WORDS_PER_LINE: usize = 10_000;
+const MAX_TEXT_BYTES: usize = 64 * 1024;
+const MAX_DISK_ENTRIES: usize = 256;
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Directory that holds persisted lyric entries, when a home directory is known.
+fn cache_dir() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    if home.is_empty() {
+        return None;
+    }
+    Some(
+        PathBuf::from(home)
+            .join("Library")
+            .join("Caches")
+            .join("lyricelle")
+            .join("lyrics"),
+    )
+}
+
+/// Returns a previously stored status for `key`, if the cache has a valid entry.
+pub(crate) fn load(key: &str) -> Option<LyricsStatus> {
+    let dir = cache_dir()?;
+    load_from(&dir, key)
+}
+
+/// Persists `status` for `key`. Only `Ready` and `Instrumental` are stored;
+/// transient statuses are ignored. Failures are silent (the cache is an
+/// optimization, never a requirement).
+pub(crate) fn store(key: &str, status: &LyricsStatus) {
+    let Some(dir) = cache_dir() else {
+        return;
+    };
+    store_in(&dir, key, status);
+}
+
+fn load_from(dir: &Path, key: &str) -> Option<LyricsStatus> {
+    let path = entry_path(dir, key);
+    let metadata = fs::metadata(&path).ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES {
+        return None;
+    }
+    let bytes = fs::read(&path).ok()?;
+    decode_entry(key, &bytes)
+}
+
+fn store_in(dir: &Path, key: &str, status: &LyricsStatus) {
+    let Some(bytes) = encode_entry(key, status) else {
+        return;
+    };
+    if bytes.len() as u64 > MAX_FILE_BYTES || fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let path = entry_path(dir, key);
+    let sequence = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let temp = dir.join(format!(
+        ".{}.{}.{}.tmp",
+        file_stem(key),
+        std::process::id(),
+        sequence
+    ));
+    if fs::write(&temp, &bytes).is_ok() && fs::rename(&temp, &path).is_ok() {
+        prune(dir);
+    } else {
+        let _ = fs::remove_file(&temp);
+    }
+}
+
+/// Keeps the on-disk cache bounded by dropping the oldest files.
+fn prune(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(SystemTime, PathBuf)> = entries
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let path = entry.path();
+            let name = path.file_name()?.to_str()?;
+            if !name.ends_with(".lyr") {
+                return None;
+            }
+            let modified = entry
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            Some((modified, path))
+        })
+        .collect();
+    if files.len() <= MAX_DISK_ENTRIES {
+        return;
+    }
+    files.sort_by_key(|(modified, _)| *modified);
+    let remove_count = files.len() - MAX_DISK_ENTRIES;
+    for (_, path) in files.into_iter().take(remove_count) {
+        let _ = fs::remove_file(path);
+    }
+}
+
+fn file_stem(key: &str) -> String {
+    format!("{:016x}", hash_key(key))
+}
+
+fn entry_path(dir: &Path, key: &str) -> PathBuf {
+    dir.join(format!("{}.lyr", file_stem(key)))
+}
+
+/// FNV-1a 64-bit hash; only used to derive a stable filename for a track key.
+fn hash_key(key: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in key.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn encode_entry(key: &str, status: &LyricsStatus) -> Option<Vec<u8>> {
+    if key.is_empty() || key.len() > MAX_KEY_BYTES {
+        return None;
+    }
+    let key_len = u32::try_from(key.len()).ok()?;
+    let mut out = Vec::new();
+    out.extend_from_slice(MAGIC);
+    out.extend_from_slice(&key_len.to_le_bytes());
+    out.extend_from_slice(key.as_bytes());
+
+    match status {
+        LyricsStatus::Instrumental => out.push(TAG_INSTRUMENTAL),
+        LyricsStatus::Ready(lyrics) => {
+            out.push(TAG_READY);
+            out.push(u8::from(lyrics.word_synced));
+            let line_count = u32::try_from(lyrics.lines.len()).ok()?;
+            out.extend_from_slice(&line_count.to_le_bytes());
+            for line in &lyrics.lines {
+                if line.text.len() > MAX_TEXT_BYTES {
+                    return None;
+                }
+                out.extend_from_slice(&line.start.to_le_bytes());
+                out.extend_from_slice(&line.end.to_le_bytes());
+                let text_len = u32::try_from(line.text.len()).ok()?;
+                out.extend_from_slice(&text_len.to_le_bytes());
+                out.extend_from_slice(line.text.as_bytes());
+                let word_count = u32::try_from(line.words.len()).ok()?;
+                out.extend_from_slice(&word_count.to_le_bytes());
+                for word in &line.words {
+                    out.extend_from_slice(&u64::try_from(word.char_start).ok()?.to_le_bytes());
+                    out.extend_from_slice(&u64::try_from(word.char_end).ok()?.to_le_bytes());
+                    out.extend_from_slice(&word.start.to_le_bytes());
+                    out.extend_from_slice(&word.end.to_le_bytes());
+                }
+            }
+        }
+        _ => return None,
+    }
+    Some(out)
+}
+
+struct Reader<'a> {
+    bytes: &'a [u8],
+    offset: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, len: usize) -> Option<&'a [u8]> {
+        let end = self.offset.checked_add(len)?;
+        let slice = self.bytes.get(self.offset..end)?;
+        self.offset = end;
+        Some(slice)
+    }
+
+    fn u8(&mut self) -> Option<u8> {
+        self.take(1)?.first().copied()
+    }
+
+    fn u32(&mut self) -> Option<u32> {
+        Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+    }
+
+    fn u64(&mut self) -> Option<u64> {
+        Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
+    }
+
+    fn f64(&mut self) -> Option<f64> {
+        let value = f64::from_le_bytes(self.take(8)?.try_into().ok()?);
+        value.is_finite().then_some(value)
+    }
+
+    fn is_finished(&self) -> bool {
+        self.offset == self.bytes.len()
+    }
+}
+
+fn decode_entry(expected_key: &str, bytes: &[u8]) -> Option<LyricsStatus> {
+    let mut reader = Reader { bytes, offset: 0 };
+    if reader.take(MAGIC.len())? != MAGIC {
+        return None;
+    }
+    let key_len = reader.u32()? as usize;
+    if key_len == 0 || key_len > MAX_KEY_BYTES {
+        return None;
+    }
+    let key = std::str::from_utf8(reader.take(key_len)?).ok()?;
+    if key != expected_key {
+        return None;
+    }
+
+    let status = match reader.u8()? {
+        TAG_INSTRUMENTAL => LyricsStatus::Instrumental,
+        TAG_READY => {
+            let word_synced = match reader.u8()? {
+                0 => false,
+                1 => true,
+                _ => return None,
+            };
+            let line_count = reader.u32()? as usize;
+            if line_count > MAX_LINES {
+                return None;
+            }
+            let mut lines = Vec::with_capacity(line_count);
+            for _ in 0..line_count {
+                let start = reader.f64()?;
+                let end = reader.f64()?;
+                if end < start {
+                    return None;
+                }
+                let text_len = reader.u32()? as usize;
+                if text_len > MAX_TEXT_BYTES {
+                    return None;
+                }
+                let text = std::str::from_utf8(reader.take(text_len)?).ok()?.to_owned();
+                let char_count = text.chars().count();
+                let word_count = reader.u32()? as usize;
+                if word_count > MAX_WORDS_PER_LINE {
+                    return None;
+                }
+                let mut words = Vec::with_capacity(word_count);
+                for _ in 0..word_count {
+                    let char_start = usize::try_from(reader.u64()?).ok()?;
+                    let char_end = usize::try_from(reader.u64()?).ok()?;
+                    let start = reader.f64()?;
+                    let end = reader.f64()?;
+                    if char_start > char_end || char_end > char_count || end < start {
+                        return None;
+                    }
+                    words.push(LyricWord {
+                        char_start,
+                        char_end,
+                        start,
+                        end,
+                    });
+                }
+                lines.push(LyricLine {
+                    text,
+                    start,
+                    end,
+                    words,
+                });
+            }
+            LyricsStatus::Ready(Lyrics { lines, word_synced })
+        }
+        _ => return None,
+    };
+    reader.is_finished().then_some(status)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{decode_entry, encode_entry, hash_key, load_from, store_in};
+    use crate::lyrics::model::{LyricLine, LyricWord, Lyrics};
+    use crate::lyrics::service::LyricsStatus;
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn sample_lyrics() -> Lyrics {
+        Lyrics {
+            word_synced: true,
+            lines: vec![LyricLine {
+                text: "hello world".into(),
+                start: 1.5,
+                end: 4.25,
+                words: vec![
+                    LyricWord {
+                        char_start: 0,
+                        char_end: 5,
+                        start: 1.5,
+                        end: 2.5,
+                    },
+                    LyricWord {
+                        char_start: 6,
+                        char_end: 11,
+                        start: 2.75,
+                        end: 4.25,
+                    },
+                ],
+            }],
+        }
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "lyricelle-cache-test-{}-{name}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn roundtrips_word_synced_lyrics() {
+        let key = "hello\u{1f}world\u{1f}album\u{1f}200";
+        let status = LyricsStatus::Ready(sample_lyrics());
+        let encoded = encode_entry(key, &status).unwrap();
+        assert_eq!(decode_entry(key, &encoded), Some(status));
+    }
+
+    #[test]
+    fn roundtrips_instrumental() {
+        let key = "track";
+        let encoded = encode_entry(key, &LyricsStatus::Instrumental).unwrap();
+        assert_eq!(
+            decode_entry(key, &encoded),
+            Some(LyricsStatus::Instrumental)
+        );
+    }
+
+    #[test]
+    fn skips_transient_statuses() {
+        assert!(encode_entry("key", &LyricsStatus::Idle).is_none());
+        assert!(encode_entry("key", &LyricsStatus::Loading).is_none());
+        assert!(encode_entry("key", &LyricsStatus::Unavailable).is_none());
+        assert!(encode_entry("", &LyricsStatus::Instrumental).is_none());
+    }
+
+    #[test]
+    fn rejects_wrong_key_truncation_and_garbage() {
+        let key = "key";
+        let encoded = encode_entry(key, &LyricsStatus::Instrumental).unwrap();
+        assert!(decode_entry("other", &encoded).is_none());
+        assert!(decode_entry(key, &encoded[..encoded.len() - 1]).is_none());
+        assert!(decode_entry(key, b"not a cache entry").is_none());
+        let mut trailing = encoded.clone();
+        trailing.push(0);
+        assert!(decode_entry(key, &trailing).is_none());
+    }
+
+    #[test]
+    fn rejects_invalid_timing_and_ranges() {
+        let key = "key";
+        let mut bad = sample_lyrics();
+        bad.lines[0].words[0].end = f64::NAN;
+        let encoded = encode_entry(key, &LyricsStatus::Ready(bad)).unwrap();
+        assert!(decode_entry(key, &encoded).is_none());
+
+        let mut bad = sample_lyrics();
+        bad.lines[0].words[0].char_end = 99;
+        let encoded = encode_entry(key, &LyricsStatus::Ready(bad)).unwrap();
+        assert!(decode_entry(key, &encoded).is_none());
+    }
+
+    #[test]
+    fn stores_and_loads_from_disk() {
+        let dir = temp_dir("disk");
+        let key = "hello\u{1f}world\u{1f}album\u{1f}200";
+        let status = LyricsStatus::Ready(sample_lyrics());
+        store_in(&dir, key, &status);
+        assert_eq!(load_from(&dir, key), Some(status));
+        assert_eq!(load_from(&dir, "missing"), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hash_is_stable_and_distinct() {
+        assert_eq!(hash_key("abc"), hash_key("abc"));
+        assert_ne!(hash_key("abc"), hash_key("abd"));
+    }
+}

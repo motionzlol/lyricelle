@@ -83,6 +83,10 @@ pub(crate) fn request(track: &Track, duration: f64) -> Lookup {
         if let Some(status) = service.cache.get(&key).cloned() {
             return Lookup::Ready(status);
         }
+        if let Some(status) = super::cache::load(&key) {
+            service.cache.insert(key.clone(), status.clone());
+            return Lookup::Ready(status);
+        }
         service.generation
     };
 
@@ -103,12 +107,18 @@ pub(crate) fn request(track: &Track, duration: f64) -> Lookup {
             if is_current {
                 service.pending = Some(result.status.clone());
             }
-            if is_current || !service.cache.contains_key(&worker_key) {
+            let should_cache = is_current || !service.cache.contains_key(&worker_key);
+            if should_cache {
                 if service.cache.len() >= MAX_CACHE_ENTRIES {
                     service.cache.clear();
                 }
-                service.cache.insert(worker_key, result.status);
+                service
+                    .cache
+                    .insert(worker_key.clone(), result.status.clone());
             }
+            drop(service);
+            // Persist successful lookups so replays work offline across runs.
+            super::cache::store(&worker_key, &result.status);
         });
     if let Err(error) = spawned {
         eprintln!("{APP_NAME}: could not start the lyrics worker: {error}");
