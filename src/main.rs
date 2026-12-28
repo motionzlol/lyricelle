@@ -15,6 +15,7 @@ mod objc;
 mod signals;
 mod sync;
 mod touchbar;
+mod update;
 
 use std::process::ExitCode;
 
@@ -34,6 +35,7 @@ fn main() -> ExitCode {
             print!("{}", config::usage());
             return ExitCode::SUCCESS;
         }
+        Command::CheckUpdate => return update::run_cli_check(),
         Command::Run(config) => config,
     };
 
