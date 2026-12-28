@@ -1,20 +1,23 @@
 //! Update check against GitHub Releases.
 //!
 //! On launch a background thread asks the GitHub API for the latest release.
-//! If its version is newer than this build, a macOS notification is shown and
-//! the result is logged. `--check-update` runs the same check synchronously and
-//! prints the result. Network failures are non-fatal.
+//! If its version is newer than this build, a notice is queued for the UI (an
+//! alert with an Open Release Page button) and the result is logged. The menu
+//! bar item can also trigger a check on demand. `--check-update` runs the same
+//! check synchronously and prints the result. Network failures are non-fatal.
 
 use std::fmt;
 use std::fs;
 use std::path::PathBuf;
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, SystemTime};
 
 use crate::config::APP_NAME;
 use crate::lyrics::http;
 use crate::lyrics::json::{self, Value};
+use crate::sync::lock_or_recover;
 
 const LATEST_RELEASE_URL: &str =
     "https://api.github.com/repos/motionzlol/lyricelle/releases/latest";
@@ -84,6 +87,25 @@ pub(crate) struct UpdateInfo {
     pub(crate) version: Version,
     pub(crate) tag: String,
     pub(crate) url: String,
+}
+
+/// Outcome of an update check queued for the main thread to present.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Notice {
+    UpdateAvailable(UpdateInfo),
+    UpToDate,
+    Failed(String),
+}
+
+static NOTICE: Mutex<Option<Notice>> = Mutex::new(None);
+
+/// Takes the most recent notice the UI has not shown yet.
+pub(crate) fn take_notice() -> Option<Notice> {
+    lock_or_recover(&NOTICE).take()
+}
+
+fn set_notice(notice: Notice) {
+    *lock_or_recover(&NOTICE) = Some(notice);
 }
 
 fn user_agent() -> String {
@@ -198,7 +220,7 @@ pub(crate) fn spawn_check() {
                         current_version(),
                         info.url
                     );
-                    notify(info);
+                    set_notice(Notice::UpdateAvailable(info.clone()));
                 }
                 Ok(None) => {
                     eprintln!("{APP_NAME}: up to date ({})", current_version());
@@ -214,27 +236,39 @@ pub(crate) fn spawn_check() {
     }
 }
 
-/// Shows a Notification Center banner without tying the check to app startup.
-fn notify(info: &UpdateInfo) {
-    let message = format!(
-        "Lyricelle {} is available (you have {}).",
-        info.version,
-        current_version()
-    );
-    let title = "Lyricelle update available";
-    let script = "on run argv
-display notification (item 1 of argv) with title (item 2 of argv)
-end run";
-    let result = Command::new("/usr/bin/osascript")
-        .arg("-e")
-        .arg(script)
-        .arg(&message)
-        .arg(title)
-        .status();
-    match result {
-        Ok(status) if status.success() => {}
-        Ok(status) => eprintln!("{APP_NAME}: update notification failed ({status})"),
-        Err(error) => eprintln!("{APP_NAME}: could not show update notification: {error}"),
+/// Runs a user-requested update check. Unlike `spawn_check` this ignores the
+/// 24-hour throttle and the automatic-check opt-out, and always reports the
+/// outcome through `take_notice` so the UI can show it.
+pub(crate) fn spawn_manual_check() {
+    let spawned = thread::Builder::new()
+        .name("update-check".to_owned())
+        .spawn(|| {
+            let notice = match check() {
+                Ok(Some(info)) => {
+                    eprintln!(
+                        "{APP_NAME}: update available: {} (current {}): {}",
+                        info.tag,
+                        current_version(),
+                        info.url
+                    );
+                    Notice::UpdateAvailable(info)
+                }
+                Ok(None) => {
+                    eprintln!("{APP_NAME}: up to date ({})", current_version());
+                    Notice::UpToDate
+                }
+                Err(error) => {
+                    eprintln!("{APP_NAME}: update check failed: {error}");
+                    Notice::Failed(error)
+                }
+            };
+            set_notice(notice);
+        });
+    if let Err(error) = spawned {
+        eprintln!("{APP_NAME}: could not start the update check: {error}");
+        set_notice(Notice::Failed(format!(
+            "could not start the update check: {error}"
+        )));
     }
 }
 

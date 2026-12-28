@@ -13,7 +13,7 @@ Dependencies point downward only:
 ```text
 main.rs
   ├── config.rs             pure CLI parsing and usage text
-  ├── app.rs                AppKit lifecycle, delegate callbacks, main timer, 60 fps lyric timer
+  ├── app.rs                AppKit lifecycle, delegate callbacks, menu bar status item, update alerts, main timer, on-demand 60 fps lyric timer
   │     ├── signals.rs      POSIX signal flags (no AppKit knowledge)
   │     ├── sync.rs         mutex locking that tolerates poisoned locks
   │     ├── now_playing/
@@ -40,7 +40,7 @@ main.rs
   │           ├── build.rs      AppKit construction of the bar views and strip item
   │           ├── track.rs      title/artist/cover updates and lyric-region sizing
   │           ├── time.rs       playback time formatting
-  │           ├── awake.rs      keep-awake assertions while the bar is shown
+  │           ├── awake.rs      keep-awake assertions while playing with the bar open
   │           ├── backlight.rs  Intel Touch Bar HID backlight guard
   │           ├── private.rs    private DFRFoundation / NSTouchBar lookups
   │           └── lyrics/
@@ -75,7 +75,9 @@ crates/adapter/            separate cdylib loaded by /usr/bin/perl
   `touchbar/build.rs` constructs the AppKit views, `touchbar/track.rs` applies
   now-playing metadata and dynamic label widths, `touchbar/time.rs` formats
   the `0:15 / 3:42` label, and `touchbar/awake.rs` keeps the bar from sleeping.
-  No Objective-C pointers escape this module tree.
+  `mod.rs` also decides when the bar needs 60 fps updates (`needs_lyric_animation`)
+  and when sleep prevention should be held (`should_keep_awake`). No
+  Objective-C pointers escape this module tree.
 - **`touchbar/lyrics/`** drives the lyric area inside the gesture surface.
   `mod.rs` owns the two reusable slots, the 60 fps refresh, and slide/fade
   transitions; `views.rs` builds the slot labels, clipped sweep view, and
@@ -111,8 +113,9 @@ crates/adapter/            separate cdylib loaded by /usr/bin/perl
   delegate class (`LyricelleAppDelegate`). The delegate receives the AppKit
   callbacks, the Touch Bar button actions (`showBar:`, `closeBar:`), the
   gesture actions (`mediaPan:`, `mediaTap:`), the 0.1 s main tick
-  (`onMainLoopTick:`), and the 60 fps lyric animation tick (`onLyricTick:`,
-  added to the main run loop's common modes so tracking cannot pause it).
+  (`onMainLoopTick:`), and the on-demand 60 fps lyric animation tick
+  (`onLyricTick:`, added to the main run loop's common modes while running so
+  tracking cannot pause it).
   `swipe_command` maps a horizontal translation to a media command and is
   unit-tested.
 - **`signals.rs`** is tiny on purpose: the C signal handler only sets atomics.
@@ -137,11 +140,15 @@ The loader loads the dylib with `DynaLoader::dl_load_file`, installs the exporte
    `MRMediaRemoteSendCommand`, the title/artist/album/artwork keys, and the
    elapsed/duration/playback-rate/timestamp keys.
 2. Calls `MRMediaRemoteGetNowPlayingInfo` with a global Objective-C block whose
-   callback copies the strings and artwork bytes into a plain Rust `Snapshot`.
-   A dispatch semaphore makes the query synchronous inside the helper. The
-   elapsed value is advanced to the current time using the reported playback
-   rate and `kMRMediaRemoteNowPlayingInfoTimestamp` (MediaRemote otherwise
-   keeps returning the track-start position for the whole song).
+   callback copies the strings and artwork bytes into a plain Rust `Snapshot`
+   and delivers it to a process-wide `QueryInbox` (semaphore plus slot). Before
+   each query the inbox drains any stale signal left by a callback that arrived
+   after an earlier timeout, then waits up to 2 s. On timeout the stream loop
+   keeps its previous snapshot and retries on the next 500 ms poll instead of
+   emitting an empty track. The elapsed value is advanced to the current time
+   using the reported playback rate and `kMRMediaRemoteNowPlayingInfoTimestamp`
+   (MediaRemote otherwise keeps returning the track-start position for the
+   whole song).
 3. Compares metadata (title/artist/album/artwork) and timing separately. It
    writes a metadata frame only when the track changes; it writes a timing
    frame only when the playback rate changes, the duration changes, or the
@@ -180,38 +187,53 @@ bundle, at `liblyricelle_adapter.dylib` next to a development binary, or at
 2. `app::run` installs signal handlers, creates an accessory `NSApplication`,
    and registers a runtime-built Objective-C delegate class.
 3. `applicationDidFinishLaunching:` asks `touchbar` to install the UI (the
-   initial state is the idle placeholder), schedules a 0.1 s repeating main
-   timer and a 60 fps repeating lyric timer (common run-loop modes), presents
-   the bar, and starts the
-   now-playing helper. A helper start failure is logged and non-fatal.
+   initial state is the idle placeholder), creates the menu bar status item
+   (`♪` with Show Lyricelle, Check for Updates…, Quit Lyricelle), schedules a
+   0.1 s repeating main timer in common run-loop modes, presents the bar, and
+   starts the now-playing helper. A helper start failure is logged and
+   non-fatal. The 60 fps lyric timer is created lazily by
+   `set_lyric_timer_running` only while `touchbar::needs_lyric_animation()`
+   reports work (playing lyrics or an unfinished slide/fade transition), and
+   is invalidated when paused, static, or collapsed.
 4. The bar stays up across app switches because it is presented with
    `presentSystemModalTouchBar:placement:systemTrayItemIdentifier:` using
    placement `1` (the expanded, system-modal bar).
 5. Tapping **✕** invokes `closeBar:`, which calls
    `minimizeSystemModalTouchBar:`. The bar folds back into its Control Strip
    item (the **♪** badge). Tapping the badge invokes `showBar:`, which presents
-   the same bar again.
-6. `SIGINT`, `SIGTERM`, or `SIGHUP` set the stop flag. The timer calls
-   `-[NSApplication terminate:]`, which runs `applicationWillTerminate:`;
+   the same bar again. `present()` also re-registers the tray item so the badge
+   returns if the Touch Bar service restarted. Opening the app again (for
+   example from Finder) reaches
+   `applicationShouldHandleReopen:hasVisibleWindows:`, which calls `present()`
+   too.
+6. Quitting is available from the menu bar **Quit Lyricelle** item
+   (`quitApp:`), and `SIGINT`, `SIGTERM`, or `SIGHUP` set the stop flag. Both
+   call `-[NSApplication terminate:]`, which runs `applicationWillTerminate:`;
    `touchbar::dismiss()` calls `dismissSystemModalTouchBar:`, clears Control
    Strip presence, removes the tray item, and resets the lyric views;
-   `lyrics::stop()` invalidates pending lookups; and `now_playing::stop()` kills
-   the helper. These are idempotent and are called again after the event loop
-   returns as a safety net.
+   `lyrics::stop()` invalidates pending lookups and retry state; and
+   `now_playing::stop()` kills the helper. The status item is removed as well.
+   These are idempotent and are called again after the event loop returns as a
+   safety net.
 
 On each 0.1 s tick, `onMainLoopTick:` handles signals, takes any pending timing
 and track updates, pushes them into `touchbar::set_playback_timing` /
 `touchbar::set_now_playing`, starts or reuses a lyric lookup for a new track,
-takes a finished lyric result if any, and calls `touchbar::refresh_playback_time`.
-The 60 fps `onLyricTick:` calls `touchbar::refresh_lyrics`. All AppKit work
-stays on the main thread.
+takes a finished lyric result if any, calls `lyrics::maybe_retry()` to retry a
+transient failure once its backoff has elapsed, calls
+`touchbar::refresh_playback_time`, starts or stops the 60 fps lyric timer, takes
+any pending update-check notice and shows it as an NSAlert, and otherwise lets
+the run loop idle. `onLyricTick:` calls `touchbar::refresh_lyrics` while the
+timer is running. All AppKit work stays on the main thread.
 
 ## Keeping the Touch Bar awake
 
 The Touch Bar dims and then switches off after roughly 30-75 seconds without
 input, regardless of which bar is showing. Lyricelle keeps it awake in two
-layers while the bar is presented, and releases both when it is minimized or
-dismissed:
+layers only while the bar is presented, a non-empty track is showing, and the
+playback rate is positive (`should_keep_awake`). Pausing, clearing the track,
+collapsing the bar, or quitting releases both layers so normal display sleep
+and screen locking resume:
 
 - `touchbar/awake.rs` holds an IOKit `PreventUserIdleDisplaySleep` power
   assertion and refreshes `IOPMAssertionDeclareUserActivity` every 15 seconds
@@ -277,7 +299,7 @@ app::on_main_loop_tick ──► lyrics::request(&Track, duration)
         ▼                                              ▼
 lyrics::take_update() ──► touchbar::set_lyrics_status(status) ──► refresh_lyrics()
                                                                           │
-                                                           every 1/30 s from onLyricTick:
+                                                           every 1/60 s from onLyricTick (only while animating):
                                                            clock_elapsed → active_line → sweep_position
                                                            → clip width, marquee, slide/fade
 ```
@@ -294,10 +316,17 @@ sync. If lrc.red yields no word-synced lyrics, LRCLIB is tried:
 are preferred; otherwise their `lyricsfile` or `syncedLyrics` is parsed. A
 word-synced result from either provider wins over a line-synced result; a
 line-synced result is used only if no word-synced one exists. The HTTP client
-is `/usr/bin/curl` (12 s timeout, response-size cap, identifying
-`User-Agent`). Each lookup runs sequentially on its own worker thread. A 429
-or 503 from LRCLIB starts a cooldown of at least its `Retry-After` header plus
-one second, during which LRCLIB is skipped; lrc.red is still tried.
+is `/usr/bin/curl` (12 s timeout, HTTPS-only redirects via `--proto-redir
+=https`, identifying `User-Agent`, and a response-size cap enforced while
+streaming stdout so older curl versions that ignore `--max-filesize` for
+chunked responses cannot buffer past the limit). Each lookup runs sequentially
+on its own worker thread. A 429 or 503 from LRCLIB starts a cooldown of at
+least its `Retry-After` header plus one second, during which LRCLIB is skipped;
+lrc.red is still tried. Transport errors, HTTP 408/429/5xx, invalid search
+JSON, and an active LRCLIB cooldown mark a provider result transient. If
+neither provider yields lyrics or an instrumental flag, the combined status is
+`Failed` when either provider was transient, and `Unavailable` only when both
+gave definitive answers.
 
 **Parsing.** All parsers produce `LyricLine { text, start, end, words }` with
 each word holding a character range and start/end seconds.
@@ -317,12 +346,17 @@ each word holding a character range and start/end seconds.
   becomes one synthetic word.
 - Enhanced LRC is a fallback if a LRCLIB record has no usable `lyricsfile`.
   Inline `<mm:ss.xx>` tags become word ranges; plain LRC lines become one
-  linear word.
+  linear word. A `<` that does not start a valid timestamp is kept as literal
+  text, so malformed tags such as `<3`, `<i>`, or a lone `<` cannot stall the
+  parser. Untimed text before the first inline tag becomes its own word
+  starting at the line's `[mm:ss]` time, and the final word's end comes only
+  from a trailing timestamp.
 
-After parsing, lines are sorted and trimmed, missing line ends prefer the last
-word end and then the next line start (last line: +2.5 s), word coverage is
-extended to the first/last character of the line, and empty/invalid entries are
-dropped. Overlapping backing lines are folded into the lead line: when the
+After parsing, lines are sorted and trimmed; a line's end prefers its explicit
+end or the final word's own end, then the next line start (last line: +2.5 s),
+so a missing final timestamp never borrows an earlier word's end. Word coverage
+is extended to the first/last character of the line, and empty/invalid entries
+are dropped. Overlapping backing lines are folded into the lead line: when the
 next line overlaps a previous line and is parenthesized or contained within it
 (tolerance 0.75 s, or 1.5 s for parenthesized lines), it is appended as
 ` (backing phrase)` in the same font, with its words' character ranges and
@@ -355,7 +389,8 @@ It never loops.
 
 `sweep_position(line, elapsed)` walks the line's words and returns a
 fractional character index: linear across each word, gliding through gaps and
-spaces, resting at the line end. `touchbar::refresh_lyrics` runs at 60 fps,
+spaces, resting at the line end. `touchbar::refresh_lyrics` runs at 60 fps
+while the on-demand timer is active,
 adds `LYRIC_SWEEP_LEAD_SECONDS` (0.28 s) to the extrapolated playback position
 to offset Touch Bar render/scanout latency, and passes the track duration for
 the dot-outro decision. Because the wipe uses proportional glyph widths,
@@ -395,14 +430,32 @@ left of the close button), so the lyric area usually spans roughly 550–660 pt.
 A line that fits that region with 12 pt margin is centered; a wider line stays
 left-aligned at first, then scrolls horizontally so the sweep head stays
 around 62% across, with 8 pt of end padding. `Loading`, `Instrumental`, and
-`Unavailable` are shown as a 14 pt centered status label (`Finding lyrics…`,
-`Instrumental`, `No synced lyrics`); `Idle` hides the lyric area.
+`Unavailable`, and `Failed` are shown as a 14 pt centered status label
+(`Finding lyrics…`, `Instrumental`, `No synced lyrics`, `Could not load
+lyrics`); `Idle` hides the lyric area.
 
-**Caching and cancellation.** The service caches completed statuses per track
-key (lowercased title/artist/album + rounded duration) for the session (max 64
-entries). Each request advances a generation; a worker only publishes its
-result if both generation and track key still match. Requesting an empty track
-cancels pending work and returns `Idle`; `stop()` clears state at quit.
+**Caching, retries, and revalidation.** The service caches definitive statuses
+(`Ready`, `Instrumental`, `Unavailable`) per track key (lowercased
+title/artist/album + rounded duration) for the session (max 64 entries).
+Transient `Failed` results are never cached; superseded workers may keep only
+positive results, so a skipped track cannot poison the cache with a negative
+answer. A `Failed` lookup for the current track publishes `Could not load
+lyrics` and schedules an automatic retry while the track remains current, with
+exponential backoff (5 s, 10 s, 20 s, 40 s, capped at 60 s). Each request
+advances a generation; a worker only publishes its result if both generation
+and track key still match. Requesting an empty track cancels pending work and
+returns `Idle`; `stop()` clears state at quit.
+
+`lyrics/cache.rs` writes `Ready` and `Instrumental` entries to
+`~/Library/Caches/lyricelle/lyrics/` in a versioned binary format (`LYRCACHE2`)
+that records the fetch time and provider alongside the lyric payload. A disk
+hit answers immediately without the network. Word-synced lyrics and
+instrumentals are served from disk as-is; a line-synced entry older than 24
+hours is still shown immediately but also starts a background `lyrics-refresh`
+worker. Only a word-synced result replaces the cached lyrics (and updates the
+UI if the track is current); repeated line-synced answers refresh the
+timestamp, and failures leave the cached lyrics intact. `LYRCACHE1` entries are
+treated as misses.
 
 **Limits.** The lyric area shows one line (or the dot break) at a time.
 Background vocals marked in TTML or given as overlapping contained lines are
@@ -468,10 +521,11 @@ fixed small margin | main item | fixed small margin
 - `com.lyricelle.touchbar.escape` — a zero-width hidden item used as
   `escapeKeyReplacementItemIdentifier`, so the system Escape slot adds no visual
   width.
-- `com.lyricelle.touchbar.strip` — an `NSButton` titled `♪` registered with
-  `addSystemTrayItem:` and `DFRElementSetControlStripPresenceForIdentifier`.
-  Its action is `showBar:`. A one-glyph title avoids the Control Strip
-  truncating the app name.
+- `com.lyricelle.touchbar.strip` — an `NSButton` titled `♪`, registered with
+  `addSystemTrayItem:` inside `present()` (so every presentation re-registers it
+  after a Touch Bar service restart) and with
+  `DFRElementSetControlStripPresenceForIdentifier`. Its action is `showBar:`. A
+  one-glyph title avoids the Control Strip truncating the app name.
 
 `DFRSystemModalShowsCloseBoxWhenFrontMost(false)` suppresses the system close
 box; the bar carries its own close button instead. There is no principal item:
@@ -487,6 +541,20 @@ abs 822 pt, the time label's 88 pt frame ends at abs 914 pt (text is
 right-aligned, typically visible around 852–911 pt), and the close button
 spans 924–996 pt.
 
+## Menu bar item
+
+`app.rs` installs an `NSStatusItem` (`♪`, `NSVariableStatusItemLength`, tooltip
+"Lyricelle") with an `NSMenu` containing:
+
+- **Show Lyricelle** → `showBar:` → `touchbar::present()`
+- **Check for Updates…** → `checkForUpdates:` → `update::spawn_manual_check()`
+- **Quit Lyricelle** → `quitApp:` → `-[NSApplication terminate:]`
+
+The menu items target the app delegate. The status item is created after the
+Touch Bar installs and retained for the life of the process (the system removes
+it when the app exits). It is the discoverable way to quit an `LSUIElement` app
+(and the only route to a manual update check outside the terminal).
+
 ## Signals
 
 | Signal | Flag | Main-thread action |
@@ -497,7 +565,8 @@ spans 924–996 pt.
 
 The signal handler uses only atomic stores, so it is async-signal-safe. The
 timer polls these flags on the main thread, avoiding AppKit calls from a signal
-handler.
+handler. **Quit Lyricelle** in the menu bar item reaches the same
+`-[NSApplication terminate:]` path through `quitApp:`.
 
 ## Packaging
 
@@ -512,16 +581,23 @@ The Touch Bar service only accepts registrations from a real `.app` bundle, so
 Contents/
   Info.plist
   MacOS/Lyricelle
+  Resources/LICENSE
   Resources/liblyricelle_adapter.dylib
 ```
 
-It copies `packaging/Info.plist`, validates it with `plutil`, ad-hoc signs the
-nested adapter dylib first and then the bundle, and verifies with
-`codesign --verify --deep --strict`. No developer account or Xcode project is
-needed.
+It copies `packaging/Info.plist` and `LICENSE`, validates the plist with
+`plutil`, ad-hoc signs the nested adapter dylib first and then the bundle, and
+verifies with `codesign --verify --deep --strict`. The script exports
+`MACOSX_DEPLOYMENT_TARGET=11.0` (unless the caller overrides it), matching
+`LSMinimumSystemVersion` 11.0 — the Apple Silicon minimum and the oldest macOS
+the app claims to support. The plist carries the MIT copyright string. No
+developer account or Xcode project is needed. `CFBundleShortVersionString` and
+`CFBundleVersion` are updated by hand alongside `Cargo.toml` when a release is
+tagged.
 
-`LSUIElement` makes the app an accessory process: no Dock icon, no menu bar, and
-it never becomes the frontmost app. The `setActivationPolicy:` call in
+`LSUIElement` makes the app an accessory process: no Dock icon and no app menu
+bar. It still shows the `♪` menu bar status item, and the update alert
+activates the app while it is on screen. The `setActivationPolicy:` call in
 `app::run` is a no-op for the bundled app (AppKit reports `NO` because the plist
 already made it an accessory) but keeps a bare binary usable for development.
 
@@ -529,8 +605,13 @@ already made it an accessory) but keeps a bare binary usable for development.
 
 - **Timing logic stays pure.** `lyrics/model.rs` and `lyrics/parse/` contain
   no AppKit code and are unit-tested; keep new lyric math there.
-- **AppKit stays behind `touchbar`.** `app.rs` owns only lifecycle, timers,
-  gesture actions, and the pump; new rendering belongs in `touchbar/lyrics/`.
+- **AppKit stays behind `touchbar`.** `app.rs` owns lifecycle, timers, gesture
+  actions, the menu bar status item, update alerts, and the pump; new Touch Bar
+  rendering belongs in `touchbar/lyrics/`.
+- **Gate sleep prevention and 60 fps work.** Sleep prevention is decided by
+  `touchbar::should_keep_awake` (presented + track + playing). New animated
+  lyric states must be reported by `touchbar::needs_lyric_animation` so the
+  60 fps timer only runs while there is something to animate.
 - **Keep closing independent of playback.** Closing the bar only minimizes it;
   `SIGUSR1`/the **♪** badge re-presents it with the current lyric state because
   the lyric views are static subviews of the same bar and the service keeps
@@ -552,13 +633,21 @@ already made it an accessory) but keeps a bare binary usable for development.
 `update.rs` queries `https://api.github.com/repos/motionzlol/lyricelle/releases/latest`
 through the shared curl helper on a background thread at launch. It compares
 the release tag (semver `major.minor.patch`, optional leading `v`, ignoring
-`-pre`/`+build` suffixes) with `CARGO_PKG_VERSION`; only a strictly newer
-version triggers a Notification Center banner via `/usr/bin/osascript`.
-Automatic checks are skipped when `LYRICELLE_NO_UPDATE_CHECK=1` is set or when
+`-pre`/`+build` suffixes) with `CARGO_PKG_VERSION`. Only a strictly newer
+version queues an `UpdateAvailable` notice; automatic checks are skipped when
+`LYRICELLE_NO_UPDATE_CHECK` is set to a non-empty value other than `0`, or when
 `~/Library/Caches/lyricelle/update-check.stamp` is less than 24 hours old.
-Any network, HTTP, or JSON failure is logged and ignored so the app keeps
-working offline. `--check-update` bypasses the throttle and opt-out, runs the
-check synchronously, prints the result, and exits.
+Network, HTTP, or JSON failures are logged and ignored so the app keeps working
+offline.
+
+Notices are taken on the main-loop tick and shown as an `NSAlert`. An
+`UpdateAvailable` alert shows the new and current versions, with **Open Release
+Page** (opens the validated release URL through `NSWorkspace`) and **Later**
+buttons; `UpToDate` and `Failed` alerts (from a manual check) have a single OK
+button. **Check for Updates…** in the menu bar item calls
+`spawn_manual_check`, which bypasses the throttle and opt-out and always queues
+a notice. `--check-update` bypasses everything, runs the check synchronously,
+prints the result, and exits.
 
 ## Private API risk
 

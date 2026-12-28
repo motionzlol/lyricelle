@@ -12,7 +12,11 @@ use lrc_red::fetch_lrc_red;
 use lrclib::fetch_lrclib;
 use matching::score_candidate;
 
-pub(crate) const USER_AGENT: &str = "Lyricelle/0.1.0 (macOS Touch Bar lyrics)";
+pub(crate) const USER_AGENT: &str = concat!(
+    "Lyricelle/",
+    env!("CARGO_PKG_VERSION"),
+    " (macOS Touch Bar lyrics)"
+);
 const JSON_ACCEPT: &str = "application/json";
 const TEXT_ACCEPT: &str = "application/xml, text/xml, text/plain;q=0.9, */*;q=0.5";
 const MAX_JSON_BYTES: usize = 16 * 1024 * 1024;
@@ -22,6 +26,13 @@ const HTTP_TIMEOUT_SECS: u64 = 12;
 pub(crate) struct FetchResult {
     pub(crate) status: LyricsStatus,
     pub(crate) detail: String,
+    /// Provider name when `status` carries lyric data ("lrc.red" or "LRCLIB").
+    pub(crate) source: Option<&'static str>,
+}
+
+/// HTTP statuses that can succeed if the lookup is tried again later.
+pub(super) fn is_transient_status(status: u16) -> bool {
+    status == 408 || status == 429 || status >= 500
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -36,15 +47,18 @@ struct ProviderResult {
     word_synced: Option<Lyrics>,
     line_synced: Option<Lyrics>,
     instrumental: bool,
+    /// True when at least one request failed in a way that may succeed later.
+    transient: bool,
     note: Option<String>,
 }
 
 impl ProviderResult {
-    fn finish(self, provider: &str) -> FetchResult {
+    fn finish(self, provider: &'static str) -> FetchResult {
         if let Some(lyrics) = self.word_synced {
             FetchResult {
                 detail: format!("word-synced, {} lines, from {provider}", lyrics.lines.len()),
                 status: LyricsStatus::Ready(lyrics),
+                source: Some(provider),
             }
         } else if let Some(lyrics) = self.line_synced {
             FetchResult {
@@ -53,18 +67,30 @@ impl ProviderResult {
                     lyrics.lines.len()
                 ),
                 status: LyricsStatus::Ready(lyrics),
+                source: Some(provider),
             }
         } else if self.instrumental {
             FetchResult {
                 detail: format!("instrumental, from {provider}"),
                 status: LyricsStatus::Instrumental,
+                source: Some(provider),
             }
         } else {
-            FetchResult {
-                detail: self
-                    .note
-                    .unwrap_or_else(|| format!("no match from {provider}")),
-                status: LyricsStatus::Unavailable,
+            let detail = self
+                .note
+                .unwrap_or_else(|| format!("no match from {provider}"));
+            if self.transient {
+                FetchResult {
+                    detail: format!("lookup failed ({detail})"),
+                    status: LyricsStatus::Failed,
+                    source: None,
+                }
+            } else {
+                FetchResult {
+                    detail,
+                    status: LyricsStatus::Unavailable,
+                    source: None,
+                }
             }
         }
     }
@@ -76,6 +102,7 @@ pub(crate) fn fetch(want: &Track, duration: f64) -> FetchResult {
         return FetchResult {
             detail: "idle".into(),
             status: LyricsStatus::Idle,
+            source: None,
         };
     }
 
@@ -127,6 +154,7 @@ pub(crate) fn fetch(want: &Track, duration: f64) -> FetchResult {
         .finish("LRCLIB");
     }
 
+    let transient = lrc_red.transient || lrclib.transient;
     let mut notes = Vec::new();
     if let Some(note) = lrc_red.note {
         notes.push(format!("lrc.red: {note}"));
@@ -134,13 +162,23 @@ pub(crate) fn fetch(want: &Track, duration: f64) -> FetchResult {
     if let Some(note) = lrclib.note {
         notes.push(format!("LRCLIB: {note}"));
     }
-    FetchResult {
-        detail: if notes.is_empty() {
-            "no synced lyrics found".into()
-        } else {
-            format!("no synced lyrics found ({})", notes.join("; "))
-        },
-        status: LyricsStatus::Unavailable,
+    let detail = if notes.is_empty() {
+        "no synced lyrics found".into()
+    } else {
+        format!("no synced lyrics found ({})", notes.join("; "))
+    };
+    if transient {
+        FetchResult {
+            detail: format!("lookup failed: {detail}"),
+            status: LyricsStatus::Failed,
+            source: None,
+        }
+    } else {
+        FetchResult {
+            detail,
+            status: LyricsStatus::Unavailable,
+            source: None,
+        }
     }
 }
 
@@ -154,4 +192,77 @@ fn number_field(value: &Value, key: &str) -> f64 {
         .and_then(Value::as_f64)
         .filter(|number| number.is_finite() && *number >= 0.0)
         .unwrap_or(0.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_transient_status, ProviderResult};
+    use crate::lyrics::model::Lyrics;
+    use crate::lyrics::service::LyricsStatus;
+
+    fn lyrics(word_synced: bool) -> Lyrics {
+        Lyrics {
+            lines: Vec::new(),
+            word_synced,
+        }
+    }
+
+    #[test]
+    fn classifies_transient_http_statuses() {
+        assert!(is_transient_status(408));
+        assert!(is_transient_status(429));
+        assert!(is_transient_status(500));
+        assert!(is_transient_status(503));
+        assert!(!is_transient_status(200));
+        assert!(!is_transient_status(404));
+        assert!(!is_transient_status(400));
+    }
+
+    #[test]
+    fn finish_separates_transient_failures_from_definitive_misses() {
+        let transient = ProviderResult {
+            note: Some("search failed (timeout)".into()),
+            transient: true,
+            ..ProviderResult::default()
+        }
+        .finish("lrc.red");
+        assert_eq!(transient.status, LyricsStatus::Failed);
+        assert_eq!(transient.source, None);
+        assert!(transient.detail.contains("search failed"));
+
+        let definitive = ProviderResult {
+            note: Some("no matching track".into()),
+            transient: false,
+            ..ProviderResult::default()
+        }
+        .finish("LRCLIB");
+        assert_eq!(definitive.status, LyricsStatus::Unavailable);
+        assert_eq!(definitive.source, None);
+
+        let line = ProviderResult {
+            line_synced: Some(lyrics(false)),
+            transient: true,
+            ..ProviderResult::default()
+        }
+        .finish("lrc.red");
+        assert!(matches!(line.status, LyricsStatus::Ready(ref l) if !l.word_synced));
+        assert_eq!(line.source, Some("lrc.red"));
+
+        let word = ProviderResult {
+            word_synced: Some(lyrics(true)),
+            ..ProviderResult::default()
+        }
+        .finish("LRCLIB");
+        assert!(matches!(word.status, LyricsStatus::Ready(ref l) if l.word_synced));
+        assert_eq!(word.source, Some("LRCLIB"));
+    }
+
+    #[test]
+    fn user_agent_tracks_the_crate_version() {
+        let expected = format!(
+            "Lyricelle/{} (macOS Touch Bar lyrics)",
+            env!("CARGO_PKG_VERSION")
+        );
+        assert_eq!(super::USER_AGENT, expected);
+    }
 }

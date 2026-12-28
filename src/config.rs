@@ -70,7 +70,9 @@ the close button, and a close button at the far right. Lyrics are fetched from
 lrc.red first, with LRCLIB as fallback. Tap anywhere else on the bar to
 play/pause, swipe right for the next track, or swipe left for the previous
 track. The bar stays visible across apps; press the close button to collapse it
-to the Control Strip, and press the music-note button there to reopen it.
+to the Control Strip, and press the music-note button there to reopen it. A
+music-note icon also sits in the menu bar with Show, Check for Updates…, and
+Quit items.
 
 IDLE_TEXT is shown next to the placeholder cover when nothing is playing
 (default: \"{DEFAULT_IDLE_TEXT}\").

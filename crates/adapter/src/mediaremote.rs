@@ -1,8 +1,6 @@
 //! MediaRemote lookup, async query block, and snapshot querying.
 
 use std::ffi::{c_int, c_void, CStr};
-use std::ptr;
-use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use crate::ffi::{
@@ -12,6 +10,7 @@ use crate::ffi::{
 use crate::snapshot::{extract_snapshot, lock_or_recover, Snapshot};
 
 const QUERY_TIMEOUT_NS: i64 = 2_000_000_000;
+const DISPATCH_TIME_NOW: u64 = 0;
 
 const MEDIA_REMOTE_PATH: &CStr =
     c"/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote";
@@ -77,8 +76,63 @@ fn get_info_block() -> &'static GetInfoBlock {
     })
 }
 
-static QUERY_SEMAPHORE: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
-static QUERY_RESULT: Mutex<Option<Snapshot>> = Mutex::new(None);
+/// The shared callback mailbox for MediaRemote queries.
+pub(crate) struct QueryInbox {
+    semaphore: *mut c_void,
+    result: Mutex<Option<Snapshot>>,
+}
+
+// The semaphore handle is owned by the process-wide inbox.
+unsafe impl Send for QueryInbox {}
+unsafe impl Sync for QueryInbox {}
+
+impl QueryInbox {
+    fn create() -> Option<Self> {
+        let semaphore = unsafe { dispatch_semaphore_create(0) };
+        if semaphore.is_null() {
+            return None;
+        }
+        Some(Self {
+            semaphore,
+            result: Mutex::new(None),
+        })
+    }
+
+    /// Drains any signal left by a callback that arrived after an earlier
+    /// query timed out, then clears the stored result.
+    fn begin(&self) {
+        loop {
+            let signalled = unsafe { dispatch_semaphore_wait(self.semaphore, DISPATCH_TIME_NOW) };
+            if signalled != 0 {
+                break;
+            }
+        }
+        *lock_or_recover(&self.result) = None;
+    }
+
+    fn deliver(&self, snapshot: Snapshot) {
+        *lock_or_recover(&self.result) = Some(snapshot);
+        unsafe {
+            dispatch_semaphore_signal(self.semaphore);
+        }
+    }
+
+    /// Waits for the callback up to `timeout_ns`; `None` means it timed out.
+    fn wait(&self, timeout_ns: i64) -> Option<Snapshot> {
+        let timeout = unsafe { dispatch_time(0, timeout_ns) };
+        let signalled = unsafe { dispatch_semaphore_wait(self.semaphore, timeout) };
+        if signalled != 0 {
+            return None;
+        }
+        lock_or_recover(&self.result).take()
+    }
+}
+
+static QUERY_INBOX: OnceLock<Option<QueryInbox>> = OnceLock::new();
+
+pub(crate) fn query_inbox() -> Option<&'static QueryInbox> {
+    QUERY_INBOX.get_or_init(QueryInbox::create).as_ref()
+}
 
 pub(super) fn media_remote() -> Option<&'static MediaRemote> {
     MEDIA_REMOTE
@@ -129,36 +183,85 @@ unsafe extern "C" fn get_info_callback(_block: *const GetInfoBlock, info: *const
         _ => Snapshot::default(),
     };
 
-    *lock_or_recover(&QUERY_RESULT) = Some(snapshot);
-
-    let semaphore = QUERY_SEMAPHORE.load(Ordering::Acquire);
-    if !semaphore.is_null() {
-        dispatch_semaphore_signal(semaphore);
+    if let Some(inbox) = query_inbox() {
+        inbox.deliver(snapshot);
     }
 }
 
-pub(super) unsafe fn query_snapshot(semaphore: *mut c_void) -> Snapshot {
-    let Some(remote) = media_remote() else {
-        return Snapshot::default();
-    };
+/// Runs one synchronous query. Returns `None` when MediaRemote does not answer
+/// within the timeout, so callers can keep their previous snapshot rather than
+/// publishing an empty track.
+pub(crate) unsafe fn query_snapshot(inbox: &QueryInbox) -> Option<Snapshot> {
+    let remote = media_remote()?;
 
-    *lock_or_recover(&QUERY_RESULT) = None;
-
+    inbox.begin();
     let block = get_info_block() as *const GetInfoBlock as *const c_void;
     let queue = dispatch_get_global_queue(0, 0);
     (remote.get_now_playing_info)(queue, block);
 
-    let timeout = dispatch_time(0, QUERY_TIMEOUT_NS);
-    let _ = dispatch_semaphore_wait(semaphore, timeout);
-
-    lock_or_recover(&QUERY_RESULT).take().unwrap_or_default()
+    inbox.wait(QUERY_TIMEOUT_NS)
 }
 
-pub(super) fn create_semaphore() -> Option<*mut c_void> {
-    let semaphore = unsafe { dispatch_semaphore_create(0) };
-    if semaphore.is_null() {
-        return None;
+#[cfg(test)]
+mod tests {
+    use super::{QueryInbox, Snapshot};
+    use std::time::Duration;
+
+    fn snapshot(title: &str) -> Snapshot {
+        Snapshot {
+            title: title.into(),
+            ..Snapshot::default()
+        }
     }
-    QUERY_SEMAPHORE.store(semaphore, Ordering::Release);
-    Some(semaphore)
+
+    #[test]
+    fn a_late_callback_does_not_desynchronize_the_next_query() {
+        let inbox = QueryInbox::create().expect("semaphore");
+        std::thread::scope(|scope| {
+            // Query 1 times out; its callback only arrives afterwards.
+            inbox.begin();
+            let late = scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(40));
+                inbox.deliver(snapshot("stale"));
+            });
+            assert!(inbox.wait(10_000_000).is_none());
+            late.join().unwrap();
+
+            // Without draining the stale signal, query 2 would wake
+            // immediately and return `None`; its own callback must win.
+            inbox.begin();
+            let current = scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(20));
+                inbox.deliver(snapshot("current"));
+            });
+            let result = inbox.wait(1_000_000_000).expect("current snapshot");
+            assert_eq!(result.title, "current");
+            current.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn a_callback_that_lands_after_the_next_begin_still_returns_data() {
+        let inbox = QueryInbox::create().expect("semaphore");
+        std::thread::scope(|scope| {
+            inbox.begin();
+            let delayed = scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(30));
+                inbox.deliver(snapshot("delayed"));
+            });
+            std::thread::sleep(Duration::from_millis(5));
+            inbox.begin();
+            let result = inbox.wait(1_000_000_000).expect("delayed snapshot");
+            assert_eq!(result.title, "delayed");
+            delayed.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn begin_clears_a_result_that_was_never_waited_for() {
+        let inbox = QueryInbox::create().expect("semaphore");
+        inbox.deliver(snapshot("orphan"));
+        inbox.begin();
+        assert!(inbox.wait(10_000_000).is_none());
+    }
 }

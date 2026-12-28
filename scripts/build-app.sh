@@ -14,6 +14,10 @@ EXECUTABLE="Lyricelle"
 ADAPTER="liblyricelle_adapter.dylib"
 TARGET="${1:-${CARGO_BUILD_TARGET:-}}"
 
+# Apple Silicon requires macOS 11; build both architectures against the same
+# minimum so LSMinimumSystemVersion in Info.plist stays honest.
+export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-11.0}"
+
 if [ -n "$TARGET" ]; then
   cargo build --manifest-path "$ROOT/Cargo.toml" --workspace --release --target "$TARGET"
   BUILD_DIR="$ROOT/target/$TARGET/release"
@@ -27,6 +31,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BUILD_DIR/lyricelle" "$APP/Contents/MacOS/$EXECUTABLE"
 cp "$BUILD_DIR/$ADAPTER" "$APP/Contents/Resources/$ADAPTER"
 cp "$ROOT/packaging/Info.plist" "$APP/Contents/Info.plist"
+cp "$ROOT/LICENSE" "$APP/Contents/Resources/LICENSE"
 
 plutil -lint "$APP/Contents/Info.plist" >/dev/null
 

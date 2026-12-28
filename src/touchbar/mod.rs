@@ -13,6 +13,7 @@ mod private;
 mod time;
 mod track;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -144,8 +145,47 @@ static TIME: Mutex<TimeDisplay> = Mutex::new(TimeDisplay {
     shown: String::new(),
 });
 
+/// True while the bar is expanded (not collapsed into the Control Strip).
+static PRESENTED: AtomicBool = AtomicBool::new(false);
+/// True while a non-empty track is on screen.
+static HAS_TRACK: AtomicBool = AtomicBool::new(false);
+
 fn state() -> Option<State> {
     *lock_or_recover(&STATE)
+}
+
+/// Sleep prevention only applies while the bar is presented, a track is
+/// showing, and playback is actually running.
+fn should_keep_awake(presented: bool, has_track: bool, rate: Option<f64>) -> bool {
+    presented && has_track && rate.is_some_and(|rate| rate.is_finite() && rate > 0.0)
+}
+
+fn update_awake() {
+    let rate = lock_or_recover(&TIME)
+        .anchor
+        .map(|anchor| anchor.timing.rate);
+    if should_keep_awake(
+        PRESENTED.load(Ordering::Relaxed),
+        HAS_TRACK.load(Ordering::Relaxed),
+        rate,
+    ) {
+        awake::start();
+    } else {
+        awake::stop();
+    }
+}
+
+/// Whether the 60 fps lyric timer has work to do right now.
+pub(crate) fn needs_lyric_animation() -> bool {
+    if !PRESENTED.load(Ordering::Relaxed) {
+        return false;
+    }
+    let (elapsed, _) = clock_state(Instant::now());
+    let playing = lock_or_recover(&TIME)
+        .anchor
+        .as_ref()
+        .is_some_and(|anchor| anchor.timing.rate.is_finite() && anchor.timing.rate > 0.0);
+    lyrics::needs_animation(playing && elapsed.is_some())
 }
 
 /// Builds and registers the Touch Bar UI.
@@ -165,7 +205,6 @@ pub(crate) fn install(delegate: Id, idle_text: &str) -> Result<(), String> {
     }
 
     api.set_close_box_visible(false);
-    api.add_tray_item(new_state.strip_item);
     api.set_strip_presence(new_state.strip_identifier, true);
 
     set_now_playing(&Track::default());
@@ -181,8 +220,11 @@ pub(crate) fn set_now_playing(track: &Track) {
     unsafe {
         apply_now_playing(&s, track);
     }
+    HAS_TRACK.store(!track.title.is_empty(), Ordering::Relaxed);
     if track.title.is_empty() {
         clear_playback_time();
+    } else {
+        update_awake();
     }
     refresh_lyrics();
 }
@@ -199,6 +241,7 @@ pub(crate) fn set_playback_timing(timing: PlaybackTiming, observed_at: Instant) 
                 captured_at: observed_at.min(now),
             });
     drop(display);
+    update_awake();
     refresh_playback_time();
     refresh_lyrics();
 }
@@ -239,6 +282,9 @@ pub(crate) fn set_lyrics_status(status: LyricsStatus) {
 
 /// Advances the sweep, dots, marquee, and transitions at 60 fps.
 pub(crate) fn refresh_lyrics() {
+    if !PRESENTED.load(Ordering::Relaxed) {
+        return;
+    }
     let now = Instant::now();
     let (elapsed, duration) = clock_state(now);
     lyrics::refresh(
@@ -282,23 +328,30 @@ fn clear_playback_time() {
         let mut display = lock_or_recover(&TIME);
         display.anchor = None;
     }
+    update_awake();
     refresh_playback_time();
 }
 
-/// Shows the bar (first launch, strip button, or `SIGUSR1`).
+/// Shows the bar (first launch, strip button, app reopen, or `SIGUSR1`).
 pub(crate) fn present() {
+    PRESENTED.store(true, Ordering::Relaxed);
     if let Some(s) = state() {
         s.api.set_close_box_visible(false);
+        // Re-register the Control Strip item in case the Touch Bar service
+        // restarted and dropped it, then re-assert the bar itself.
+        s.api.add_tray_item(s.strip_item);
         s.api.present(s.bar, s.strip_identifier);
-        // Re-assert presence in case the Touch Bar service restarted.
         s.api.set_strip_presence(s.strip_identifier, true);
-        awake::start();
     }
+    update_awake();
+    refresh_playback_time();
+    refresh_lyrics();
 }
 
 /// Collapses the bar into its Control Strip button (close button or `SIGUSR2`).
 pub(crate) fn minimize() {
-    awake::stop();
+    PRESENTED.store(false, Ordering::Relaxed);
+    update_awake();
     if let Some(s) = state() {
         s.api.minimize(s.bar);
         s.api.set_strip_presence(s.strip_identifier, true);
@@ -307,6 +360,8 @@ pub(crate) fn minimize() {
 
 /// Removes the modal bar and the Control Strip item. Idempotent.
 pub(crate) fn dismiss() {
+    PRESENTED.store(false, Ordering::Relaxed);
+    HAS_TRACK.store(false, Ordering::Relaxed);
     awake::stop();
     let current = {
         let mut guard = lock_or_recover(&STATE);
@@ -324,4 +379,21 @@ pub(crate) fn dismiss() {
     display.shown.clear();
     drop(display);
     lyrics::reset();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_keep_awake;
+
+    #[test]
+    fn awake_only_while_presented_with_a_track_and_positive_playback_rate() {
+        assert!(should_keep_awake(true, true, Some(1.0)));
+        assert!(should_keep_awake(true, true, Some(2.0)));
+        assert!(!should_keep_awake(false, true, Some(1.0)));
+        assert!(!should_keep_awake(true, false, Some(1.0)));
+        assert!(!should_keep_awake(true, true, Some(0.0)));
+        assert!(!should_keep_awake(true, true, Some(-1.0)));
+        assert!(!should_keep_awake(true, true, Some(f64::NAN)));
+        assert!(!should_keep_awake(true, true, None));
+    }
 }

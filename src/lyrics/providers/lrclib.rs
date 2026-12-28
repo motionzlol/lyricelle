@@ -8,8 +8,8 @@ use crate::now_playing::Track;
 use crate::sync::lock_or_recover;
 
 use super::{
-    number_field, score_candidate, string_field, Candidate, ProviderResult, HTTP_TIMEOUT_SECS,
-    JSON_ACCEPT, MAX_JSON_BYTES, USER_AGENT,
+    is_transient_status, number_field, score_candidate, string_field, Candidate, ProviderResult,
+    HTTP_TIMEOUT_SECS, JSON_ACCEPT, MAX_JSON_BYTES, USER_AGENT,
 };
 use crate::lyrics::http::{self, encode_component};
 use crate::lyrics::json::{self, Value};
@@ -21,23 +21,29 @@ const MAX_LRCLIB_CANDIDATES: usize = 3;
 /// Set while LRCLIB's `Retry-After` cooldown after a 429/503 is active.
 static LRCLIB_COOLDOWN: Mutex<Option<Instant>> = Mutex::new(None);
 
+fn cooldown_active(until: Option<Instant>, now: Instant) -> bool {
+    matches!(until, Some(until) if now < until)
+}
+
+fn cooldown_until(now: Instant, retry_after: Option<u64>) -> (Instant, u64) {
+    let seconds = retry_after.unwrap_or(1).clamp(1, MAX_RETRY_AFTER_SECS) + 1;
+    (now + Duration::from_secs(seconds), seconds)
+}
+
 fn lrclib_cooling_down() -> bool {
     let mut guard = lock_or_recover(&LRCLIB_COOLDOWN);
-    match *guard {
-        Some(until) if Instant::now() < until => true,
-        Some(_) => {
-            *guard = None;
-            false
-        }
-        None => false,
+    if cooldown_active(*guard, Instant::now()) {
+        true
+    } else {
+        *guard = None;
+        false
     }
 }
 
 /// Starts an LRCLIB cooldown and returns the wait in seconds.
 fn lrclib_start_cooldown(retry_after: Option<u64>) -> u64 {
-    let seconds = retry_after.unwrap_or(1).clamp(1, MAX_RETRY_AFTER_SECS) + 1;
-    let mut guard = lock_or_recover(&LRCLIB_COOLDOWN);
-    *guard = Some(Instant::now() + Duration::from_secs(seconds));
+    let (until, seconds) = cooldown_until(Instant::now(), retry_after);
+    *lock_or_recover(&LRCLIB_COOLDOWN) = Some(until);
     seconds
 }
 
@@ -94,6 +100,7 @@ pub(super) fn fetch_lrclib(want: &Track, duration: f64) -> ProviderResult {
     let mut result = ProviderResult::default();
     if lrclib_cooling_down() {
         result.note = Some("waiting out a rate-limit cooldown".into());
+        result.transient = true;
         return result;
     }
 
@@ -119,8 +126,8 @@ pub(super) fn fetch_lrclib(want: &Track, duration: f64) -> ProviderResult {
         MAX_JSON_BYTES,
         HTTP_TIMEOUT_SECS,
     ) {
-        Ok(response) if response.status == 200 => {
-            if let Ok(value) = json::parse(&response.body) {
+        Ok(response) if response.status == 200 => match json::parse(&response.body) {
+            Ok(value) => {
                 if let Some(record) = LrclibRecord::from_value(&value) {
                     if score_candidate(want, duration, &record.candidate).is_some() {
                         merge_lrclib_record(record, &mut result);
@@ -133,7 +140,8 @@ pub(super) fn fetch_lrclib(want: &Track, duration: f64) -> ProviderResult {
                     }
                 }
             }
-        }
+            Err(_) => result.transient = true,
+        },
         Ok(response) if response.status == 404 => {}
         Ok(response) if response.status == 429 || response.status == 503 => {
             let wait = lrclib_start_cooldown(response.retry_after);
@@ -141,13 +149,16 @@ pub(super) fn fetch_lrclib(want: &Track, duration: f64) -> ProviderResult {
                 "rate limited (HTTP {}); cooling down for {wait}s",
                 response.status
             ));
+            result.transient = true;
             return result;
         }
         Ok(response) => {
             result.note = Some(format!("get returned HTTP {}", response.status));
+            result.transient = is_transient_status(response.status);
         }
         Err(error) => {
             result.note = Some(format!("request failed ({error})"));
+            result.transient = true;
             return result;
         }
     }
@@ -172,6 +183,7 @@ pub(super) fn fetch_lrclib(want: &Track, duration: f64) -> ProviderResult {
         Ok(response) => response,
         Err(error) => {
             result.note = Some(format!("search failed ({error})"));
+            result.transient = true;
             return result;
         }
     };
@@ -181,14 +193,17 @@ pub(super) fn fetch_lrclib(want: &Track, duration: f64) -> ProviderResult {
             "rate limited (HTTP {}); cooling down for {wait}s",
             response.status
         ));
+        result.transient = true;
         return result;
     }
     if response.status != 200 {
         result.note = Some(format!("search returned HTTP {}", response.status));
+        result.transient = is_transient_status(response.status);
         return result;
     }
     let Ok(root) = json::parse(&response.body) else {
         result.note = Some("invalid search response".into());
+        result.transient = true;
         return result;
     };
     let items = root.as_array().unwrap_or_default();
@@ -239,5 +254,42 @@ fn merge_lrclib_record(record: LrclibRecord, result: &mut ProviderResult) {
             result.instrumental = true;
         }
         None => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{cooldown_active, cooldown_until, MAX_RETRY_AFTER_SECS};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn cooldown_expires_at_its_deadline() {
+        let start = Instant::now();
+        assert!(!cooldown_active(None, start));
+        let until = start + Duration::from_secs(5);
+        assert!(cooldown_active(Some(until), start));
+        assert!(cooldown_active(Some(until), start + Duration::from_secs(4)));
+        assert!(!cooldown_active(Some(until), until));
+        assert!(!cooldown_active(
+            Some(until),
+            start + Duration::from_secs(6)
+        ));
+    }
+
+    #[test]
+    fn cooldown_duration_clamps_retry_after() {
+        let now = Instant::now();
+        let (until, seconds) = cooldown_until(now, None);
+        assert_eq!(seconds, 2);
+        assert_eq!(until, now + Duration::from_secs(2));
+
+        let (_, seconds) = cooldown_until(now, Some(0));
+        assert_eq!(seconds, 2);
+
+        let (_, seconds) = cooldown_until(now, Some(30));
+        assert_eq!(seconds, 31);
+
+        let (_, seconds) = cooldown_until(now, Some(999));
+        assert_eq!(seconds, MAX_RETRY_AFTER_SECS + 1);
     }
 }
