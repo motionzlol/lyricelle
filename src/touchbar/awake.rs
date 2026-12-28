@@ -2,9 +2,10 @@
 //!
 //! The Touch Bar dims and then switches off after a while without input. While
 //! the Lyricelle bar is on screen we hold a display-sleep power assertion,
-//! refresh user activity every 15 seconds, and (on Intel Macs) watch the Touch
-//! Bar backlight's HID report and undo the system's dim/off step. Everything is
-//! released when the bar is minimized or dismissed so normal sleep resumes.
+//! refresh user activity every 15 seconds, and undo the system's dim/off step
+//! (through `DFRBrightnessClient` on Apple Silicon, or the backlight's HID
+//! report on Intel/T2). Everything is released when the bar is minimized or
+//! dismissed so normal sleep resumes.
 
 use std::ffi::c_void;
 use std::sync::Mutex;

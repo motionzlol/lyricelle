@@ -1,14 +1,20 @@
-//! Keeps the Intel/T2 Touch Bar backlight from dimming or switching off.
+//! Keeps the Touch Bar backlight from dimming or switching off.
 //!
-//! On Intel Macs the Touch Bar backlight is an Apple HID device (05ac:8102,
+//! On Intel/T2 Macs the Touch Bar backlight is an Apple HID device (05ac:8102,
 //! usage page 0xff12). Feature report 1 carries a dimming step (1 = normal,
 //! 2 = dimmed, 3+ = off) and the brightness factor. The system raises the step
 //! after a period without input, so while the bar should stay awake we watch
 //! the report and put the step back to 1 whenever it changes.
+//!
+//! On Apple Silicon models there is no HID backlight; the same role is served
+//! by `DFRBrightnessClient` in `dfr.rs`. `Backlight::open` picks whichever
+//! backend this Mac has.
 
 use std::ffi::{c_char, c_int, c_long, c_void, CString};
 use std::ptr;
 use std::time::{Duration, Instant};
+
+use super::dfr::DfrBrightness;
 
 const VENDOR_ID: i32 = 0x05ac;
 const PRODUCT_ID: i32 = 0x8102;
@@ -76,8 +82,31 @@ extern "C" {
     ) -> i32;
 }
 
-/// An open handle to the Touch Bar backlight HID device.
-pub(super) struct Backlight {
+/// An open backlight guard, whichever backend this Mac provides.
+pub(super) enum Backlight {
+    Dfr(DfrBrightness),
+    Intel(IntelBacklight),
+}
+
+impl Backlight {
+    /// Opens the Touch Bar backlight guard if this Mac has one.
+    pub(super) fn open() -> Option<Self> {
+        if let Some(dfr) = DfrBrightness::open() {
+            return Some(Self::Dfr(dfr));
+        }
+        IntelBacklight::open().map(Self::Intel)
+    }
+
+    pub(super) fn keep_awake(&mut self, now: Instant) -> bool {
+        match self {
+            Self::Dfr(dfr) => dfr.keep_awake(now),
+            Self::Intel(intel) => intel.keep_awake(now),
+        }
+    }
+}
+
+/// An open handle to the Intel/T2 Touch Bar backlight HID device.
+pub(super) struct IntelBacklight {
     device: *mut c_void,
     last_factor: Option<u32>,
     last_check: Option<Instant>,
@@ -85,12 +114,12 @@ pub(super) struct Backlight {
 }
 
 // The device handle is only used from the main thread while `AWAKE` is held.
-unsafe impl Send for Backlight {}
+unsafe impl Send for IntelBacklight {}
 
-impl Backlight {
-    /// Opens the backlight device if this Mac has one (Intel/T2 models do;
+impl IntelBacklight {
+    /// Opens the HID backlight device if this Mac has one (Intel/T2 models do;
     /// Apple Silicon models don't).
-    pub(super) fn open() -> Option<Self> {
+    fn open() -> Option<Self> {
         let device = unsafe { open_device() }?;
         Some(Self {
             device,
@@ -104,7 +133,7 @@ impl Backlight {
     /// normal when the system has dimmed or switched off the Touch Bar.
     /// Returns false once the device stops answering so the caller can close
     /// this handle and try to open the device again.
-    pub(super) fn keep_awake(&mut self, now: Instant) -> bool {
+    fn keep_awake(&mut self, now: Instant) -> bool {
         if self
             .last_check
             .is_some_and(|at| now.saturating_duration_since(at) < CHECK_INTERVAL)
@@ -149,7 +178,7 @@ impl Backlight {
     }
 }
 
-impl Drop for Backlight {
+impl Drop for IntelBacklight {
     fn drop(&mut self) {
         unsafe {
             IOHIDDeviceClose(self.device, 0);

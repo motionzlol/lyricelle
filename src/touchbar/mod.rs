@@ -7,6 +7,7 @@
 mod awake;
 mod backlight;
 mod build;
+mod dfr;
 mod lyrics;
 mod private;
 mod time;

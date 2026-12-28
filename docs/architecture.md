@@ -225,8 +225,17 @@ dismissed:
   the last factor seen in the normal state, so the panel never stays dimmed or
   off. If reads start failing the handle is dropped and reopened on the next
   retry interval.
+- On Apple Silicon Macs there is no HID backlight; TouchBarServer drives the
+  same idle ladder through the private `DFRBrightness.framework`.
+  `touchbar/dfr.rs` opens a `DFRBrightnessClient` when `getDFRDisplayID`
+  reports a DFR display (ID ≥ 2) and polls `getDimmingStep` four times a
+  second. If the step is above 1 it restores step 1 with
+  `dimToStep:1 withPeriod:0.0` (and calls `turnOn` for the low-power off step).
+  Missing symbols fall back silently to the HID backend or no backlight guard.
+  The client is released when the guard is dropped.
 
-No permissions or private APIs are involved.
+No permissions are required; the Apple Silicon backend uses private APIs that
+`dfr.rs` resolves dynamically and checks before use.
 
 ## Playback time
 
