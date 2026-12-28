@@ -2,19 +2,30 @@
 # Build the release binary and helper dylib, then package them as an ad-hoc
 # signed Lyricelle.app. The Touch Bar service only accepts registrations from a
 # real app bundle.
+#
+# Usage: scripts/build-app.sh [TARGET]
+# TARGET is an optional Rust target triple, for example x86_64-apple-darwin to
+# build the Intel app on an Apple Silicon machine.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP="$ROOT/build/Lyricelle.app"
 EXECUTABLE="Lyricelle"
 ADAPTER="liblyricelle_adapter.dylib"
+TARGET="${1:-${CARGO_BUILD_TARGET:-}}"
 
-cargo build --manifest-path "$ROOT/Cargo.toml" --workspace --release
+if [ -n "$TARGET" ]; then
+  cargo build --manifest-path "$ROOT/Cargo.toml" --workspace --release --target "$TARGET"
+  BUILD_DIR="$ROOT/target/$TARGET/release"
+else
+  cargo build --manifest-path "$ROOT/Cargo.toml" --workspace --release
+  BUILD_DIR="$ROOT/target/release"
+fi
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp "$ROOT/target/release/lyricelle" "$APP/Contents/MacOS/$EXECUTABLE"
-cp "$ROOT/target/release/$ADAPTER" "$APP/Contents/Resources/$ADAPTER"
+cp "$BUILD_DIR/lyricelle" "$APP/Contents/MacOS/$EXECUTABLE"
+cp "$BUILD_DIR/$ADAPTER" "$APP/Contents/Resources/$ADAPTER"
 cp "$ROOT/packaging/Info.plist" "$APP/Contents/Info.plist"
 
 plutil -lint "$APP/Contents/Info.plist" >/dev/null
