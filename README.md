@@ -22,7 +22,7 @@ Tap to play or pause, swipe right for the next track, or swipe left to go back. 
 
 | Feature | Details |
 |:--|:--|
-| **Word-by-word sweep** | Each word lights up as it's sung, and background vocals in parentheses get their own timing. |
+| **Word-by-word sweep** | Each word lights up as it's sung, and background vocals in parentheses get their own lane and sweep. |
 | **Long lines scroll** | The line slides sideways so the sweep stays in view instead of shrinking the text. |
 | **Instrumental breaks** | Intros, interludes, and outros become three slowly filling dots. |
 | **Any Now Playing app** | Works with Spotify, Apple Music, and anything else that reports to macOS Now Playing. |

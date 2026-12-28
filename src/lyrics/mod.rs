@@ -13,6 +13,6 @@ mod providers;
 mod service;
 
 pub(crate) use model::{
-    dots_progress, sweep_position, ActiveContent, LyricLine, LyricWord, Lyrics,
+    dots_progress, sweep_position, ActiveContent, BackingVocal, LyricLine, LyricWord, Lyrics,
 };
 pub(crate) use service::{maybe_retry, request, stop, take_update, Lookup, LyricsStatus};

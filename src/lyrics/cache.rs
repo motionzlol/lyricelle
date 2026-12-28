@@ -10,20 +10,14 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
-use super::model::{LyricLine, LyricWord, Lyrics};
+mod codec;
+
 use super::service::LyricsStatus;
+use codec::{decode_entry, encode_entry};
 
-const MAGIC: &[u8; 9] = b"LYRCACHE2";
-const TAG_READY: u8 = 0;
-const TAG_INSTRUMENTAL: u8 = 1;
-const MAX_KEY_BYTES: usize = 4096;
-const MAX_SOURCE_BYTES: usize = 64;
 const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
-const MAX_LINES: usize = 10_000;
-const MAX_WORDS_PER_LINE: usize = 10_000;
-const MAX_TEXT_BYTES: usize = 64 * 1024;
 const MAX_DISK_ENTRIES: usize = 256;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -159,214 +153,11 @@ fn hash_key(key: &str) -> u64 {
     hash
 }
 
-fn encode_entry(
-    key: &str,
-    status: &LyricsStatus,
-    source: Option<&str>,
-    fetched_at: SystemTime,
-) -> Option<Vec<u8>> {
-    if key.is_empty() || key.len() > MAX_KEY_BYTES {
-        return None;
-    }
-    let source = source.filter(|name| !name.is_empty()).unwrap_or("");
-    if source.len() > MAX_SOURCE_BYTES {
-        return None;
-    }
-    let fetched_secs = fetched_at.duration_since(UNIX_EPOCH).ok()?.as_secs();
-    let key_len = u32::try_from(key.len()).ok()?;
-    let source_len = u16::try_from(source.len()).ok()?;
-
-    let mut out = Vec::new();
-    out.extend_from_slice(MAGIC);
-    out.extend_from_slice(&key_len.to_le_bytes());
-    out.extend_from_slice(key.as_bytes());
-    out.extend_from_slice(&fetched_secs.to_le_bytes());
-    out.extend_from_slice(&source_len.to_le_bytes());
-    out.extend_from_slice(source.as_bytes());
-
-    match status {
-        LyricsStatus::Instrumental => out.push(TAG_INSTRUMENTAL),
-        LyricsStatus::Ready(lyrics) => {
-            if lyrics.lines.len() > MAX_LINES {
-                return None;
-            }
-            out.push(TAG_READY);
-            out.push(u8::from(lyrics.word_synced));
-            let line_count = u32::try_from(lyrics.lines.len()).ok()?;
-            out.extend_from_slice(&line_count.to_le_bytes());
-            for line in &lyrics.lines {
-                if line.text.len() > MAX_TEXT_BYTES
-                    || !line.start.is_finite()
-                    || !line.end.is_finite()
-                    || line.end < line.start
-                    || line.words.len() > MAX_WORDS_PER_LINE
-                {
-                    return None;
-                }
-                out.extend_from_slice(&line.start.to_le_bytes());
-                out.extend_from_slice(&line.end.to_le_bytes());
-                let text_len = u32::try_from(line.text.len()).ok()?;
-                out.extend_from_slice(&text_len.to_le_bytes());
-                out.extend_from_slice(line.text.as_bytes());
-                let char_count = line.text.chars().count();
-                let word_count = u32::try_from(line.words.len()).ok()?;
-                out.extend_from_slice(&word_count.to_le_bytes());
-                for word in &line.words {
-                    if word.char_start > word.char_end
-                        || word.char_end > char_count
-                        || !word.start.is_finite()
-                        || !word.end.is_finite()
-                        || word.end < word.start
-                    {
-                        return None;
-                    }
-                    out.extend_from_slice(&u64::try_from(word.char_start).ok()?.to_le_bytes());
-                    out.extend_from_slice(&u64::try_from(word.char_end).ok()?.to_le_bytes());
-                    out.extend_from_slice(&word.start.to_le_bytes());
-                    out.extend_from_slice(&word.end.to_le_bytes());
-                }
-            }
-        }
-        _ => return None,
-    }
-    Some(out)
-}
-
-struct Reader<'a> {
-    bytes: &'a [u8],
-    offset: usize,
-}
-
-impl<'a> Reader<'a> {
-    fn take(&mut self, len: usize) -> Option<&'a [u8]> {
-        let end = self.offset.checked_add(len)?;
-        let slice = self.bytes.get(self.offset..end)?;
-        self.offset = end;
-        Some(slice)
-    }
-
-    fn u8(&mut self) -> Option<u8> {
-        self.take(1)?.first().copied()
-    }
-
-    fn u16(&mut self) -> Option<u16> {
-        Some(u16::from_le_bytes(self.take(2)?.try_into().ok()?))
-    }
-
-    fn u32(&mut self) -> Option<u32> {
-        Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
-    }
-
-    fn u64(&mut self) -> Option<u64> {
-        Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
-    }
-
-    fn f64(&mut self) -> Option<f64> {
-        let value = f64::from_le_bytes(self.take(8)?.try_into().ok()?);
-        value.is_finite().then_some(value)
-    }
-
-    fn is_finished(&self) -> bool {
-        self.offset == self.bytes.len()
-    }
-}
-
-fn decode_entry(expected_key: &str, bytes: &[u8]) -> Option<CachedEntry> {
-    let mut reader = Reader { bytes, offset: 0 };
-    if reader.take(MAGIC.len())? != MAGIC {
-        return None;
-    }
-    let key_len = reader.u32()? as usize;
-    if key_len == 0 || key_len > MAX_KEY_BYTES {
-        return None;
-    }
-    let key = std::str::from_utf8(reader.take(key_len)?).ok()?;
-    if key != expected_key {
-        return None;
-    }
-    let fetched_secs = reader.u64()?;
-    let fetched_at = UNIX_EPOCH.checked_add(Duration::from_secs(fetched_secs))?;
-    let source_len = reader.u16()? as usize;
-    if source_len > MAX_SOURCE_BYTES {
-        return None;
-    }
-    let source = if source_len == 0 {
-        None
-    } else {
-        Some(
-            std::str::from_utf8(reader.take(source_len)?)
-                .ok()?
-                .to_owned(),
-        )
-    };
-
-    let status = match reader.u8()? {
-        TAG_INSTRUMENTAL => LyricsStatus::Instrumental,
-        TAG_READY => {
-            let word_synced = match reader.u8()? {
-                0 => false,
-                1 => true,
-                _ => return None,
-            };
-            let line_count = reader.u32()? as usize;
-            if line_count > MAX_LINES {
-                return None;
-            }
-            let mut lines = Vec::with_capacity(line_count);
-            for _ in 0..line_count {
-                let start = reader.f64()?;
-                let end = reader.f64()?;
-                if end < start {
-                    return None;
-                }
-                let text_len = reader.u32()? as usize;
-                if text_len > MAX_TEXT_BYTES {
-                    return None;
-                }
-                let text = std::str::from_utf8(reader.take(text_len)?).ok()?.to_owned();
-                let char_count = text.chars().count();
-                let word_count = reader.u32()? as usize;
-                if word_count > MAX_WORDS_PER_LINE {
-                    return None;
-                }
-                let mut words = Vec::with_capacity(word_count);
-                for _ in 0..word_count {
-                    let char_start = usize::try_from(reader.u64()?).ok()?;
-                    let char_end = usize::try_from(reader.u64()?).ok()?;
-                    let start = reader.f64()?;
-                    let end = reader.f64()?;
-                    if char_start > char_end || char_end > char_count || end < start {
-                        return None;
-                    }
-                    words.push(LyricWord {
-                        char_start,
-                        char_end,
-                        start,
-                        end,
-                    });
-                }
-                lines.push(LyricLine {
-                    text,
-                    start,
-                    end,
-                    words,
-                });
-            }
-            LyricsStatus::Ready(Lyrics { lines, word_synced })
-        }
-        _ => return None,
-    };
-    reader.is_finished().then_some(CachedEntry {
-        status,
-        fetched_at,
-        source,
-    })
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{decode_entry, encode_entry, hash_key, load_from, store_in};
-    use crate::lyrics::model::{LyricLine, LyricWord, Lyrics};
+    use super::codec::{decode_entry, encode_entry};
+    use super::{hash_key, load_from, store_in};
+    use crate::lyrics::model::{BackingVocal, LyricLine, LyricWord, Lyrics};
     use crate::lyrics::service::LyricsStatus;
     use std::fs;
     use std::path::PathBuf;
@@ -393,8 +184,40 @@ mod tests {
                         end: 4.25,
                     },
                 ],
+                backing: None,
             }],
         }
+    }
+
+    #[test]
+    fn roundtrips_backing_vocal_lane_and_rejects_bad_ranges() {
+        let key = "track";
+        let mut lyrics = sample_lyrics(true);
+        lyrics.lines[0].backing = Some(BackingVocal {
+            text: "(ooh)".into(),
+            words: vec![LyricWord {
+                char_start: 0,
+                char_end: 5,
+                start: 1.75,
+                end: 3.0,
+            }],
+        });
+        let status = LyricsStatus::Ready(lyrics);
+        let encoded = encode_entry(key, &status, Some("lrc.red"), fetched_at()).unwrap();
+        let decoded = decode_entry(key, &encoded).unwrap();
+        assert_eq!(decoded.status, status);
+
+        let mut bad = sample_lyrics(true);
+        bad.lines[0].backing = Some(BackingVocal {
+            text: "(ooh)".into(),
+            words: vec![LyricWord {
+                char_start: 0,
+                char_end: 6,
+                start: 1.75,
+                end: 3.0,
+            }],
+        });
+        assert!(encode_entry(key, &LyricsStatus::Ready(bad), None, fetched_at()).is_none());
     }
 
     fn fetched_at() -> SystemTime {
@@ -470,7 +293,7 @@ mod tests {
         assert!(decode_entry(key, b"not a cache entry").is_none());
 
         let mut old_format = encoded.clone();
-        old_format[..9].copy_from_slice(b"LYRCACHE1");
+        old_format[..9].copy_from_slice(b"LYRCACHE2");
         assert!(decode_entry(key, &old_format).is_none());
 
         let mut trailing = encoded.clone();

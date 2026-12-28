@@ -98,7 +98,11 @@ pub(crate) fn parse_ttml(xml: &str, word_level_hint: bool) -> Result<Lyrics, Str
                 if let Some(line) = builder.as_mut() {
                     let start = attr(&attrs, "begin").and_then(parse_time);
                     let end = attr(&attrs, "end").and_then(parse_time);
-                    line.open_span(start, end);
+                    let role = attr(&attrs, "ttm:role").or_else(|| attr(&attrs, "role"));
+                    let background = role
+                        .map(|value| value.split_whitespace().any(|token| token == "x-bg"))
+                        .unwrap_or(false);
+                    line.open_span(start, end, background);
                 }
             }
             "br" => {
@@ -121,30 +125,45 @@ pub(crate) fn parse_ttml(xml: &str, word_level_hint: bool) -> Result<Lyrics, Str
 struct TtmlLine {
     start: f64,
     end: Option<f64>,
+    lead: TtmlPhrase,
+    backing: Vec<TtmlPhrase>,
+    open_backing: Vec<usize>,
+    spans: Vec<TtmlSpan>,
+}
+
+struct TtmlPhrase {
     text: String,
     char_count: usize,
     words: Vec<RawWord>,
-    spans: Vec<TtmlSpan>,
+    start: Option<f64>,
+    end: Option<f64>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PhraseId {
+    Lead,
+    Backing(usize),
 }
 
 struct TtmlSpan {
     start: Option<f64>,
     end: Option<f64>,
     char_start: usize,
+    phrase: PhraseId,
     /// A nested timed span already produced a word; a wrapper span
     /// (`ttm:role="x-bg"`) must not duplicate it.
     had_timed_child: bool,
+    closes_backing: bool,
 }
 
-impl TtmlLine {
-    fn new(start: f64, end: Option<f64>) -> Self {
+impl TtmlPhrase {
+    fn new() -> Self {
         Self {
-            start,
-            end,
             text: String::new(),
             char_count: 0,
             words: Vec::new(),
-            spans: Vec::new(),
+            start: None,
+            end: None,
         }
     }
 
@@ -166,13 +185,65 @@ impl TtmlLine {
         self.text.push(' ');
         self.char_count += 1;
     }
+}
 
-    fn open_span(&mut self, start: Option<f64>, end: Option<f64>) {
+impl TtmlLine {
+    fn new(start: f64, end: Option<f64>) -> Self {
+        Self {
+            start,
+            end,
+            lead: TtmlPhrase::new(),
+            backing: Vec::new(),
+            open_backing: Vec::new(),
+            spans: Vec::new(),
+        }
+    }
+
+    fn current_phrase(&mut self) -> &mut TtmlPhrase {
+        match self.open_backing.last().copied() {
+            Some(index) => &mut self.backing[index],
+            None => &mut self.lead,
+        }
+    }
+
+    fn phrase_mut(&mut self, phrase: PhraseId) -> &mut TtmlPhrase {
+        match phrase {
+            PhraseId::Lead => &mut self.lead,
+            PhraseId::Backing(index) => &mut self.backing[index],
+        }
+    }
+
+    fn push_text(&mut self, decoded: &str) {
+        self.current_phrase().push_text(decoded);
+    }
+
+    fn push_space(&mut self) {
+        self.current_phrase().push_space();
+    }
+
+    fn open_span(&mut self, start: Option<f64>, end: Option<f64>, background: bool) {
+        let closes_backing = background && self.open_backing.is_empty();
+        let phrase = if closes_backing {
+            let index = self.backing.len();
+            let mut phrase = TtmlPhrase::new();
+            phrase.start = start;
+            phrase.end = end;
+            self.backing.push(phrase);
+            self.open_backing.push(index);
+            PhraseId::Backing(index)
+        } else if let Some(index) = self.open_backing.last().copied() {
+            PhraseId::Backing(index)
+        } else {
+            PhraseId::Lead
+        };
+        let char_start = self.phrase_mut(phrase).char_count;
         self.spans.push(TtmlSpan {
             start,
             end,
-            char_start: self.char_count,
+            char_start,
+            phrase,
             had_timed_child: false,
+            closes_backing,
         });
     }
 
@@ -180,24 +251,31 @@ impl TtmlLine {
         let Some(span) = self.spans.pop() else {
             return;
         };
-        let char_end = self.char_count;
-        if span.had_timed_child {
-            if let Some(parent) = self.spans.last_mut() {
+        let char_end = self.phrase_mut(span.phrase).char_count;
+        if !span.had_timed_child && char_end > span.char_start {
+            self.phrase_mut(span.phrase).words.push(RawWord {
+                char_start: span.char_start,
+                char_end,
+                start: span.start,
+                end: span.end,
+            });
+            self.mark_parent_timed(span.phrase);
+        } else if span.had_timed_child {
+            self.mark_parent_timed(span.phrase);
+        }
+        if span.closes_backing {
+            self.open_backing.pop();
+        }
+    }
+
+    /// Marks the parent span timed only when both spans shape the same phrase.
+    /// A background span nested in a lead span must not suppress the lead span's
+    /// own word.
+    fn mark_parent_timed(&mut self, phrase: PhraseId) {
+        if let Some(parent) = self.spans.last_mut() {
+            if parent.phrase == phrase {
                 parent.had_timed_child = true;
             }
-            return;
-        }
-        if char_end <= span.char_start {
-            return;
-        }
-        self.words.push(RawWord {
-            char_start: span.char_start,
-            char_end,
-            start: span.start,
-            end: span.end,
-        });
-        if let Some(parent) = self.spans.last_mut() {
-            parent.had_timed_child = true;
         }
     }
 
@@ -205,13 +283,40 @@ impl TtmlLine {
         while !self.spans.is_empty() {
             self.close_span();
         }
-        let word_level = !self.words.is_empty();
+        let mut backing = Vec::new();
+        for phrase in self.backing {
+            let TtmlPhrase {
+                text,
+                words,
+                start,
+                end,
+                ..
+            } = phrase;
+            if text.trim().is_empty() {
+                continue;
+            }
+            let bg_start = start
+                .or_else(|| words.first().and_then(|word| word.start))
+                .unwrap_or(self.start);
+            let bg_end = end.or_else(|| words.last().and_then(|word| word.end));
+            let word_level = !words.is_empty();
+            backing.push(RawLine {
+                text,
+                start: bg_start,
+                end: bg_end,
+                words,
+                word_level,
+                backing: Vec::new(),
+            });
+        }
+        let word_level = !self.lead.words.is_empty();
         parsed.push(RawLine {
-            text: self.text,
+            text: self.lead.text,
             start: self.start,
             end: self.end,
-            words: self.words,
+            words: self.lead.words,
             word_level,
+            backing,
         });
     }
 }
@@ -421,27 +526,32 @@ mod tests {
     use super::parse_ttml;
 
     #[test]
-    fn parses_word_timed_ttml_and_includes_background_vocals() {
+    fn parses_word_timed_ttml_with_background_vocals_in_a_separate_lane() {
         let xml = r#"<tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata" lrc:timing="Word"><body><div><p begin="10.000" end="13.500" ttm:agent="v1"><span begin="10.000" end="10.400">I'm</span> <span begin="10.400" end="10.800">just</span> <span begin="10.800" end="11.100">a</span> <span begin="11.100" end="12.000">poor</span> <span begin="12.000" end="13.000">boy</span> <span ttm:role="x-bg"><span begin="10.200" end="13.200">(Ooh, poor boy)</span></span></p><p begin="13.600" end="15.000">Tom &amp; Jerry&#39;s &quot;show&quot;</p></div></body></tt>"#;
         let lyrics = parse_ttml(xml, true).unwrap();
         assert!(lyrics.word_synced);
         assert_eq!(lyrics.lines.len(), 2);
 
         let first = &lyrics.lines[0];
-        assert_eq!(first.text, "I'm just a poor boy (Ooh, poor boy)");
+        assert_eq!(first.text, "I'm just a poor boy");
         assert_eq!(first.start, 10.0);
-        assert_eq!(first.end, 13.5);
-        assert_eq!(first.words.len(), 6);
+        assert_eq!(first.end, 13.0);
+        assert_eq!(first.tail_end(), 13.2);
+        assert_eq!(first.words.len(), 5);
         assert_eq!(first.words[0].start, 10.0);
         assert_eq!(first.words[0].end, 10.4);
         assert_eq!(first.words[0].char_start, 0);
         assert_eq!(first.words[0].char_end, 3);
         assert_eq!(first.words[4].char_start, 16);
         assert_eq!(first.words[4].char_end, 19);
-        assert_eq!(first.words[5].start, 10.2);
-        assert_eq!(first.words[5].end, 13.2);
-        assert_eq!(first.words[5].char_start, 20);
-        assert_eq!(first.words[5].char_end, 35);
+
+        let backing = first.backing.as_ref().expect("background vocal lane");
+        assert_eq!(backing.text, "(Ooh, poor boy)");
+        assert_eq!(backing.words.len(), 1);
+        assert_eq!(backing.words[0].start, 10.2);
+        assert_eq!(backing.words[0].end, 13.2);
+        assert_eq!(backing.words[0].char_start, 0);
+        assert_eq!(backing.words[0].char_end, 15);
 
         let second = &lyrics.lines[1];
         assert_eq!(second.text, "Tom & Jerry's \"show\"");
@@ -450,6 +560,57 @@ mod tests {
         assert_eq!(second.words[0].char_end, second.text.chars().count());
         assert_eq!(second.words[0].start, 13.6);
         assert_eq!(second.words[0].end, 15.0);
+    }
+
+    #[test]
+    fn ttml_background_wrapper_timing_and_parentheses_are_handled() {
+        let xml = r#"<tt><body><p begin="1.000"><span begin="1.000" end="1.500">Lead</span> <span ttm:role="x-bg" begin="2.000" end="3.500">ooh</span></p><p begin="4.000" end="5.000">Next</p></body></tt>"#;
+        let lyrics = parse_ttml(xml, true).unwrap();
+        let first = &lyrics.lines[0];
+        // No explicit </p> end: the lead's own last word closes the line, not
+        // the parenthesized backing vocal that runs longer.
+        assert_eq!(first.text, "Lead");
+        assert_eq!(first.end, 1.5);
+        assert_eq!(first.tail_end(), 3.5);
+        let backing = first.backing.as_ref().expect("background vocal lane");
+        assert_eq!(backing.text, "(ooh)");
+        assert_eq!(backing.words.len(), 1);
+        assert_eq!(backing.words[0].start, 2.0);
+        assert_eq!(backing.words[0].end, 3.5);
+        assert_eq!(backing.words[0].char_start, 0);
+        assert_eq!(backing.words[0].char_end, 5);
+    }
+
+    #[test]
+    fn ttml_background_nested_in_a_lead_span_keeps_both_words() {
+        let xml = r#"<tt><body><p begin="1.000" end="3.000"><span begin="1.000" end="3.000">Hello <span ttm:role="x-bg"><span begin="1.500" end="2.500">(ooh)</span></span></span></p></body></tt>"#;
+        let lyrics = parse_ttml(xml, true).unwrap();
+        let line = &lyrics.lines[0];
+        assert_eq!(line.text, "Hello");
+        assert_eq!(line.words.len(), 1);
+        assert_eq!(line.words[0].start, 1.0);
+        assert_eq!(line.words[0].end, 3.0);
+        let backing = line.backing.as_ref().expect("backing vocal lane");
+        assert_eq!(backing.text, "(ooh)");
+        assert_eq!(backing.words.len(), 1);
+        assert_eq!(backing.words[0].start, 1.5);
+        assert_eq!(backing.words[0].end, 2.5);
+    }
+
+    #[test]
+    fn ttml_next_line_enters_while_previous_backing_vocal_is_still_playing() {
+        let xml = r#"<tt><body><div><p begin="10.000" end="20.000"><span begin="10.000" end="14.000">Lead line</span> <span ttm:role="x-bg"><span begin="12.000" end="20.000">(long ooh)</span></span></p><p begin="15.500" end="18.000"><span begin="15.500" end="18.000">Next line</span></p></div></body></tt>"#;
+        let lyrics = parse_ttml(xml, true).unwrap();
+        assert_eq!(lyrics.lines.len(), 2);
+        let first = &lyrics.lines[0];
+        assert_eq!(first.text, "Lead line");
+        assert_eq!(first.end, 14.0);
+        assert_eq!(first.tail_end(), 20.0);
+        assert_eq!(lyrics.lines[1].text, "Next line");
+        assert_eq!(
+            lyrics.active_content(15.0, 30.0),
+            Some(crate::lyrics::ActiveContent::Line(1))
+        );
     }
 
     #[test]

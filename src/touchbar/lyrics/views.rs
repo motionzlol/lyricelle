@@ -2,9 +2,10 @@
 
 use crate::lyrics::LyricsStatus;
 use crate::objc::{self, c_bool, class, msg, Id};
-use crate::touchbar::build::make_label;
+use crate::touchbar::build::{make_label, set_label_text};
 use crate::touchbar::{ALIGN_LEFT, BAR_HEIGHT};
 
+use super::dots::{DOT_CENTER_Y, DOT_DIAMETER, DOT_SPACING};
 use super::*;
 
 pub(crate) unsafe fn build(surface: Id, region_x: f64, region_width: f64) {
@@ -40,41 +41,9 @@ pub(crate) unsafe fn build(surface: Id, region_x: f64, region_width: f64) {
         let layer: Id = msg!(Id, (), container, c"layer");
         msg!((), (objc::Bool), layer, c"setMasksToBounds:", c_bool(true));
 
-        let base_label = make_label(
-            "",
-            base_font,
-            dim_color,
-            ALIGN_LEFT,
-            objc::rect(0.0, TEXT_Y, 1.0, TEXT_HEIGHT),
-            false,
-        );
-        set_single_line(base_label);
-
-        let clip_view = make_view(0.0, 0.0, 0.0, BAR_HEIGHT);
-        msg!((), (objc::Bool), clip_view, c"setWantsLayer:", c_bool(true));
-        let clip_layer: Id = msg!(Id, (), clip_view, c"layer");
-        msg!(
-            (),
-            (objc::Bool),
-            clip_layer,
-            c"setMasksToBounds:",
-            c_bool(true)
-        );
-        set_hidden(clip_view, true);
-
-        let bright_label = make_label(
-            "",
-            base_font,
-            bright_color,
-            ALIGN_LEFT,
-            objc::rect(0.0, TEXT_Y, 1.0, TEXT_HEIGHT),
-            false,
-        );
-        set_single_line(bright_label);
-
-        msg!((), (Id), clip_view, c"addSubview:", bright_label);
-        msg!((), (Id), container, c"addSubview:", base_label);
-        msg!((), (Id), container, c"addSubview:", clip_view);
+        let lead = make_lane(container, base_font, dim_color, bright_color);
+        let backing = make_lane(container, base_font, dim_color, bright_color);
+        set_lane_labels_hidden(backing, true);
 
         let mut dots = [std::ptr::null_mut(); 3];
         for (index, dot_slot) in dots.iter_mut().enumerate() {
@@ -112,9 +81,8 @@ pub(crate) unsafe fn build(surface: Id, region_x: f64, region_width: f64) {
 
         slot_views.push(SlotUi {
             container,
-            base_label,
-            clip_view,
-            bright_label,
+            lead,
+            backing,
             dots,
         });
     }
@@ -140,6 +108,62 @@ pub(crate) unsafe fn build(surface: Id, region_x: f64, region_width: f64) {
         status_text: String::new(),
         status_hidden: true,
     });
+}
+
+unsafe fn make_lane(container: Id, base_font: Id, dim_color: Id, bright_color: Id) -> LaneUi {
+    let base_label = make_label(
+        "",
+        base_font,
+        dim_color,
+        ALIGN_LEFT,
+        objc::rect(0.0, TEXT_Y, 1.0, TEXT_HEIGHT),
+        false,
+    );
+    set_single_line(base_label);
+
+    let clip_view = make_view(0.0, 0.0, 0.0, BAR_HEIGHT);
+    msg!((), (objc::Bool), clip_view, c"setWantsLayer:", c_bool(true));
+    let clip_layer: Id = msg!(Id, (), clip_view, c"layer");
+    msg!(
+        (),
+        (objc::Bool),
+        clip_layer,
+        c"setMasksToBounds:",
+        c_bool(true)
+    );
+    set_hidden(clip_view, true);
+
+    let bright_label = make_label(
+        "",
+        base_font,
+        bright_color,
+        ALIGN_LEFT,
+        objc::rect(0.0, TEXT_Y, 1.0, TEXT_HEIGHT),
+        false,
+    );
+    set_single_line(bright_label);
+
+    msg!((), (Id), clip_view, c"addSubview:", bright_label);
+    msg!((), (Id), container, c"addSubview:", base_label);
+    msg!((), (Id), container, c"addSubview:", clip_view);
+
+    LaneUi {
+        base_label,
+        clip_view,
+        bright_label,
+    }
+}
+
+pub(super) unsafe fn set_lane_labels_hidden(lane: LaneUi, hidden: bool) {
+    set_hidden(lane.base_label, hidden);
+    set_hidden(lane.bright_label, hidden);
+}
+
+pub(super) unsafe fn set_lane_text(lane: LaneUi, text: &str, font: Id) {
+    set_label_text(lane.base_label, text);
+    set_label_text(lane.bright_label, text);
+    msg!((), (Id), lane.base_label, c"setFont:", font);
+    msg!((), (Id), lane.bright_label, c"setFont:", font);
 }
 
 pub(super) unsafe fn measure_text(text: &str, font: Id) -> f64 {

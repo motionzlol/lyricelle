@@ -17,12 +17,47 @@ pub(crate) struct LyricWord {
     pub(crate) end: f64,
 }
 
+/// Parenthetical backing vocal that plays alongside its lead line. It has its
+/// own text and word timings so it can sweep independently of the lead.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct BackingVocal {
+    pub(crate) text: String,
+    pub(crate) words: Vec<LyricWord>,
+}
+
+impl BackingVocal {
+    /// Playback time at which the backing vocal's last word finishes.
+    pub(crate) fn end(&self) -> f64 {
+        self.words.iter().map(|word| word.end).fold(0.0, f64::max)
+    }
+
+    /// Sweep head position for the backing vocal's own text.
+    pub(crate) fn sweep_position(&self, elapsed: f64) -> f64 {
+        sweep_words(&self.words, elapsed)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct LyricLine {
     pub(crate) text: String,
     pub(crate) start: f64,
     pub(crate) end: f64,
     pub(crate) words: Vec<LyricWord>,
+    /// Optional second lane shown alongside the line. The lead's own `end`
+    /// never includes this backing tail, so a new line can take over while a
+    /// backing vocal is still finishing.
+    pub(crate) backing: Option<BackingVocal>,
+}
+
+impl LyricLine {
+    /// End of everything this line shows, including a lingering backing vocal.
+    /// Used for gap/dot decisions, not for when the next line may enter.
+    pub(crate) fn tail_end(&self) -> f64 {
+        match &self.backing {
+            Some(backing) => self.end.max(backing.end()),
+            None => self.end,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -61,6 +96,8 @@ impl Lyrics {
     }
 
     /// Index of the line that owns `elapsed` seconds, ignoring dot breaks.
+    /// Entry is based on lead-line ends only, so a previous line's backing
+    /// vocal can never hold the display past the next line's entry.
     pub(crate) fn active_line(&self, elapsed: f64) -> Option<usize> {
         if self.lines.is_empty() || !elapsed.is_finite() {
             return None;
@@ -99,24 +136,25 @@ impl Lyrics {
             return Some(ActiveContent::Line(0));
         }
 
-        if elapsed >= line.end {
+        let tail_end = line.tail_end();
+        if elapsed >= tail_end {
             if let Some(next) = self.lines.get(index + 1) {
-                let gap = next.start - line.end;
+                let gap = next.start - tail_end;
                 if gap >= DOTS_MIN_GAP {
                     return Some(ActiveContent::Dots {
-                        since: line.end,
+                        since: tail_end,
                         until: self.line_entry(index + 1),
                     });
                 }
             } else {
                 let outro_end = if duration.is_finite() && duration > 0.0 {
-                    duration.max(line.end)
+                    duration.max(tail_end)
                 } else {
-                    line.end + DOTS_UNKNOWN_DURATION
+                    tail_end + DOTS_UNKNOWN_DURATION
                 };
-                if outro_end - line.end >= DOTS_MIN_GAP {
+                if outro_end - tail_end >= DOTS_MIN_GAP {
                     return Some(ActiveContent::Dots {
-                        since: line.end,
+                        since: tail_end,
                         until: outro_end,
                     });
                 }
@@ -136,10 +174,15 @@ pub(crate) fn dots_progress(since: f64, until: f64, elapsed: f64) -> f64 {
     ((elapsed - since) / span).clamp(0.0, 1.0)
 }
 
+/// Sweep head position for a lead line's words, in Unicode scalar values.
+pub(crate) fn sweep_position(line: &LyricLine, elapsed: f64) -> f64 {
+    sweep_words(&line.words, elapsed)
+}
+
 /// Sweep head position in Unicode scalar values. It moves linearly through
 /// each word and glides across spaces and pauses.
-pub(crate) fn sweep_position(line: &LyricLine, elapsed: f64) -> f64 {
-    let Some(first) = line.words.first() else {
+fn sweep_words(words: &[LyricWord], elapsed: f64) -> f64 {
+    let Some(first) = words.first() else {
         return 0.0;
     };
     if !elapsed.is_finite() {
@@ -152,7 +195,7 @@ pub(crate) fn sweep_position(line: &LyricLine, elapsed: f64) -> f64 {
         return cursor_c;
     }
 
-    for word in &line.words {
+    for word in words {
         if word.start > cursor_t {
             if elapsed < word.start {
                 let fraction = ((elapsed - cursor_t) / (word.start - cursor_t)).clamp(0.0, 1.0);
@@ -183,7 +226,8 @@ pub(crate) fn sweep_position(line: &LyricLine, elapsed: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        dots_progress, sweep_position, ActiveContent, LyricLine, LyricWord, Lyrics, LINE_LEAD,
+        dots_progress, sweep_position, ActiveContent, BackingVocal, LyricLine, LyricWord, Lyrics,
+        LINE_LEAD,
     };
 
     fn line(start: f64, end: f64) -> LyricLine {
@@ -192,6 +236,16 @@ mod tests {
             start,
             end,
             words: Vec::new(),
+            backing: None,
+        }
+    }
+
+    fn word(start: f64, end: f64) -> LyricWord {
+        LyricWord {
+            char_start: 0,
+            char_end: 1,
+            start,
+            end,
         }
     }
 
@@ -363,6 +417,7 @@ mod tests {
             text: "ab cd".into(),
             start: 1.0,
             end: 5.0,
+            backing: None,
             words: vec![
                 LyricWord {
                     char_start: 0,
@@ -395,6 +450,7 @@ mod tests {
             text: "hello".into(),
             start: 10.0,
             end: 14.0,
+            backing: None,
             words: vec![LyricWord {
                 char_start: 0,
                 char_end: 5,
@@ -405,5 +461,107 @@ mod tests {
         assert_eq!(sweep_position(&line, 9.0), 0.0);
         assert!((sweep_position(&line, 12.0) - 2.5).abs() < 1e-9);
         assert_eq!(sweep_position(&line, 14.0), 5.0);
+    }
+
+    #[test]
+    fn new_line_takes_over_while_previous_backing_vocal_is_still_playing() {
+        let mut first = line(10.0, 12.0);
+        first.text = "lead".into();
+        first.words = vec![LyricWord {
+            char_start: 0,
+            char_end: 4,
+            start: 10.0,
+            end: 12.0,
+        }];
+        first.backing = Some(BackingVocal {
+            text: "(ooh)".into(),
+            words: vec![LyricWord {
+                char_start: 0,
+                char_end: 5,
+                start: 11.0,
+                end: 15.0,
+            }],
+        });
+        let mut second = line(14.0, 16.0);
+        second.text = "next".into();
+        second.words = vec![LyricWord {
+            char_start: 0,
+            char_end: 4,
+            start: 14.0,
+            end: 16.0,
+        }];
+        let lyrics = Lyrics {
+            lines: vec![first, second],
+            word_synced: true,
+        };
+
+        assert_eq!(first_tail(&lyrics), 15.0);
+        // Still on line 0 while its lead and backing overlap.
+        assert_eq!(
+            lyrics.active_content(13.0, 30.0),
+            Some(ActiveContent::Line(0))
+        );
+        // Line 1 enters 0.55 s early even though backing runs until 15 s.
+        assert_eq!(lyrics.active_line(14.0 - LINE_LEAD), Some(1));
+        assert_eq!(
+            lyrics.active_content(14.0 - LINE_LEAD, 30.0),
+            Some(ActiveContent::Line(1))
+        );
+        assert_eq!(lyrics.active_line(15.0), Some(1));
+    }
+
+    fn first_tail(lyrics: &Lyrics) -> f64 {
+        lyrics.lines[0].tail_end()
+    }
+
+    #[test]
+    fn backing_tail_holds_the_line_and_delays_dots_until_it_finishes() {
+        let mut first = line(10.0, 12.0);
+        first.words = vec![word(10.0, 12.0)];
+        first.backing = Some(BackingVocal {
+            text: "(ooh)".into(),
+            words: vec![LyricWord {
+                char_start: 0,
+                char_end: 5,
+                start: 11.0,
+                end: 15.0,
+            }],
+        });
+        let mut next = line(20.0, 22.0);
+        next.words = vec![word(20.0, 22.0)];
+        let lyrics = Lyrics {
+            lines: vec![first, next],
+            word_synced: true,
+        };
+        // Backing continues 12..15, so no dots yet and the line stays up.
+        assert_eq!(
+            lyrics.active_content(13.0, 30.0),
+            Some(ActiveContent::Line(0))
+        );
+        // Dots only start once the backing vocal itself has finished.
+        assert_eq!(
+            lyrics.active_content(16.0, 30.0),
+            Some(ActiveContent::Dots {
+                since: 15.0,
+                until: 20.0 - LINE_LEAD,
+            })
+        );
+    }
+
+    #[test]
+    fn backing_vocal_sweeps_independently_of_the_lead() {
+        let backing = BackingVocal {
+            text: "(ab)".into(),
+            words: vec![LyricWord {
+                char_start: 1,
+                char_end: 3,
+                start: 2.0,
+                end: 4.0,
+            }],
+        };
+        assert_eq!(backing.sweep_position(1.0), 1.0);
+        assert!((backing.sweep_position(3.0) - 2.0).abs() < 1e-9);
+        assert_eq!(backing.sweep_position(5.0), 3.0);
+        assert_eq!(backing.end(), 4.0);
     }
 }

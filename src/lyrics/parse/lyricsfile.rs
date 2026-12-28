@@ -117,6 +117,7 @@ pub(crate) fn parse_lyricsfile(yaml: &str, word_level_hint: bool) -> Result<Lyri
                 end: line_end,
                 words: Vec::new(),
                 word_level: false,
+                backing: Vec::new(),
             });
             continue;
         }
@@ -153,6 +154,7 @@ pub(crate) fn parse_lyricsfile(yaml: &str, word_level_hint: bool) -> Result<Lyri
             end: line_end,
             words,
             word_level: true,
+            backing: Vec::new(),
         });
     }
 
@@ -348,7 +350,7 @@ plain: |-
     }
 
     #[test]
-    fn merges_overlapping_backing_lines_into_the_lead_line() {
+    fn keeps_overlapping_backing_lines_in_a_separate_lane() {
         let yaml = r#"version: '1.0'
 lines:
   - text: "Hello world"
@@ -375,15 +377,20 @@ lines:
         let lyrics = parse_lyricsfile(yaml, true).unwrap();
         assert_eq!(lyrics.lines.len(), 2);
         let first = &lyrics.lines[0];
-        assert_eq!(first.text, "Hello world (Ooh)");
+        assert_eq!(first.text, "Hello world");
         assert_eq!(first.start, 1.0);
-        assert_eq!(first.end, 5.2);
-        assert_eq!(first.words.len(), 3);
+        assert_eq!(first.end, 4.0);
+        assert_eq!(first.tail_end(), 5.2);
+        assert_eq!(first.words.len(), 2);
         assert_eq!(first.words[0].char_start, 0);
         assert_eq!(first.words[1].char_start, 6);
-        assert_eq!(first.words[2].char_start, 12);
-        assert_eq!(first.words[2].char_end, 17);
-        assert_eq!(first.words[2].start, 1.5);
+        let backing = first.backing.as_ref().expect("backing vocal lane");
+        assert_eq!(backing.text, "(Ooh)");
+        assert_eq!(backing.words.len(), 1);
+        assert_eq!(backing.words[0].char_start, 0);
+        assert_eq!(backing.words[0].char_end, 5);
+        assert_eq!(backing.words[0].start, 1.5);
+        assert_eq!(backing.words[0].end, 5.2);
         assert_eq!(lyrics.lines[1].text, "Next line");
     }
 
@@ -410,11 +417,86 @@ lines:
 "#;
         let lyrics = parse_lyricsfile(yaml, true).unwrap();
         assert_eq!(lyrics.lines.len(), 1);
-        assert_eq!(lyrics.lines[0].text, "Lead line (backing echo)");
-        assert_eq!(lyrics.lines[0].words.len(), 3);
-        assert_eq!(lyrics.lines[0].words[2].char_start, 11);
-        assert_eq!(lyrics.lines[0].words[2].char_end, 24);
-        assert_eq!(lyrics.lines[0].words[2].start, 1.2);
-        assert_eq!(lyrics.lines[0].end, 4.2);
+        let line = &lyrics.lines[0];
+        assert_eq!(line.text, "Lead line");
+        assert_eq!(line.words.len(), 2);
+        assert_eq!(line.end, 3.9);
+        assert_eq!(line.tail_end(), 4.2);
+        let backing = line.backing.as_ref().expect("backing vocal lane");
+        assert_eq!(backing.text, "(backing echo)");
+        assert_eq!(backing.words.len(), 1);
+        assert_eq!(backing.words[0].char_start, 0);
+        assert_eq!(backing.words[0].char_end, 14);
+        assert_eq!(backing.words[0].start, 1.2);
+        assert_eq!(backing.words[0].end, 4.2);
+    }
+
+    #[test]
+    fn splits_trailing_parenthetical_backing_from_inline_words() {
+        let yaml = r#"lines:
+  - text: "Hello world (ooh yeah)"
+    start_ms: 1000
+    end_ms: 5000
+    words:
+      - text: "Hello "
+        start_ms: 1000
+        end_ms: 1800
+      - text: "world "
+        start_ms: 1800
+        end_ms: 3000
+      - text: "(ooh "
+        start_ms: 2000
+        end_ms: 3200
+      - text: "yeah)"
+        start_ms: 3200
+        end_ms: 4500
+"#;
+        let lyrics = parse_lyricsfile(yaml, true).unwrap();
+        assert_eq!(lyrics.lines.len(), 1);
+        let line = &lyrics.lines[0];
+        assert_eq!(line.text, "Hello world");
+        assert_eq!(line.words.len(), 2);
+        assert_eq!(line.end, 3.0);
+        assert_eq!(line.tail_end(), 4.5);
+        let backing = line.backing.as_ref().expect("backing vocal lane");
+        assert_eq!(backing.text, "(ooh yeah)");
+        assert_eq!(backing.words.len(), 2);
+        assert_eq!(backing.words[0].char_start, 0);
+        assert_eq!(backing.words[0].char_end, 5);
+        assert_eq!(backing.words[0].start, 2.0);
+        assert_eq!(backing.words[0].end, 3.2);
+        assert_eq!(backing.words[1].char_start, 5);
+        assert_eq!(backing.words[1].char_end, 10);
+        assert_eq!(backing.words[1].start, 3.2);
+        assert_eq!(backing.words[1].end, 4.5);
+    }
+
+    #[test]
+    fn attaches_a_parenthesized_line_that_starts_before_its_lead() {
+        let yaml = r#"lines:
+  - text: "(ooh)"
+    start_ms: 900
+    end_ms: 1600
+    words:
+      - text: "(ooh)"
+        start_ms: 900
+        end_ms: 1600
+  - text: "Lead"
+    start_ms: 1000
+    end_ms: 3000
+    words:
+      - text: "Lead"
+        start_ms: 1000
+        end_ms: 3000
+"#;
+        let lyrics = parse_lyricsfile(yaml, true).unwrap();
+        assert_eq!(lyrics.lines.len(), 1);
+        let line = &lyrics.lines[0];
+        assert_eq!(line.text, "Lead");
+        assert_eq!(line.start, 1.0);
+        let backing = line.backing.as_ref().expect("backing vocal lane");
+        assert_eq!(backing.text, "(ooh)");
+        assert_eq!(backing.words[0].start, 0.9);
+        assert_eq!(backing.words[0].end, 1.6);
     }
 }
