@@ -221,11 +221,12 @@ impl Service {
     fn complete_revalidation(
         &mut self,
         key: &str,
-        generation: u64,
         result: FetchResult,
         fetched_at: SystemTime,
     ) -> Option<CachedEntry> {
-        let is_current = self.generation == generation && self.current_key.as_deref() == Some(key);
+        // An upgrade is always safe to cache; publish it only while the bar is
+        // showing this key, even if it was a superseded generation (A → B → A).
+        let key_is_current = self.current_key.as_deref() == Some(key);
         match result.status {
             LyricsStatus::Ready(lyrics) if lyrics.word_synced => {
                 let entry = CachedEntry {
@@ -234,7 +235,7 @@ impl Service {
                     source: result.source.map(str::to_owned),
                 };
                 insert_cache(&mut self.cache, key.to_owned(), entry.clone());
-                if is_current {
+                if key_is_current {
                     self.pending = Some(entry.status.clone());
                     self.retry = None;
                 }
@@ -290,7 +291,6 @@ pub(crate) fn request(track: &Track, duration: f64) -> Lookup {
     enum Next {
         Cached {
             entry: CachedEntry,
-            generation: u64,
             revalidate: bool,
         },
         Fetch {
@@ -306,24 +306,16 @@ pub(crate) fn request(track: &Track, duration: f64) -> Lookup {
         let generation = service.begin_request(&key);
         if let Some(entry) = service.cache.get(&key).cloned() {
             let revalidate = needs_line_upgrade(&entry, SystemTime::now());
-            Next::Cached {
-                entry,
-                generation,
-                revalidate,
-            }
+            Next::Cached { entry, revalidate }
         } else {
             Next::Fetch { generation }
         }
     };
 
     match next {
-        Next::Cached {
-            entry,
-            generation,
-            revalidate,
-        } => {
+        Next::Cached { entry, revalidate } => {
             if revalidate {
-                spawn_revalidation(track, duration, &key, generation);
+                spawn_revalidation(track, duration, &key);
             }
             Lookup::Ready(entry.status)
         }
@@ -340,7 +332,7 @@ pub(crate) fn request(track: &Track, duration: f64) -> Lookup {
                     is_current
                 };
                 if is_current && revalidate {
-                    spawn_revalidation(track, duration, &key, generation);
+                    spawn_revalidation(track, duration, &key);
                 }
                 return if is_current {
                     Lookup::Ready(entry.status)
@@ -412,7 +404,7 @@ fn spawn_fetch(track: Track, duration: f64, key: String, generation: u64, attemp
     }
 }
 
-fn spawn_revalidation(track: &Track, duration: f64, key: &str, generation: u64) {
+fn spawn_revalidation(track: &Track, duration: f64, key: &str) {
     let worker_track = track.clone();
     let worker_key = key.to_owned();
     let spawned = thread::Builder::new()
@@ -426,7 +418,7 @@ fn spawn_revalidation(track: &Track, duration: f64, key: &str, generation: u64) 
             let fetched_at = SystemTime::now();
             let to_store = {
                 let mut service = lock_or_recover(&SERVICE);
-                service.complete_revalidation(&worker_key, generation, result, fetched_at)
+                service.complete_revalidation(&worker_key, result, fetched_at)
             };
             if let Some(entry) = to_store {
                 cache::store(
@@ -689,7 +681,7 @@ mod tests {
         let later = fetched_at() + LINE_SYNCED_REFRESH_INTERVAL;
         let upgraded = LyricsStatus::Ready(lyrics(true));
         let stored = service
-            .complete_revalidation("track", 7, result(upgraded.clone(), Some("lrc.red")), later)
+            .complete_revalidation("track", result(upgraded.clone(), Some("lrc.red")), later)
             .expect("upgrade persisted");
         assert_eq!(stored.status, upgraded);
         assert_eq!(stored.source.as_deref(), Some("lrc.red"));
@@ -714,7 +706,6 @@ mod tests {
 
         let stored = service.complete_revalidation(
             "track",
-            7,
             result(line_entry.status.clone(), Some("LRCLIB")),
             later,
         );
@@ -725,7 +716,6 @@ mod tests {
 
         let stored = service.complete_revalidation(
             "track",
-            7,
             result(LyricsStatus::Failed, None),
             later + Duration::from_secs(1),
         );
@@ -734,6 +724,32 @@ mod tests {
         assert_eq!(cached.status, line_entry.status);
         assert_eq!(cached.fetched_at, later + Duration::from_secs(1));
         assert!(service.pending.is_none());
+    }
+
+    #[test]
+    fn a_revalidation_upgrade_surfaces_when_the_key_is_current_again() {
+        let mut service = Service::default();
+        service.begin_request("track");
+        service.begin_request("other");
+        service.begin_request("track");
+        service.cache.insert(
+            "track".into(),
+            CachedEntry {
+                status: LyricsStatus::Ready(lyrics(false)),
+                fetched_at: fetched_at(),
+                source: Some("LRCLIB".into()),
+            },
+        );
+        let upgraded = LyricsStatus::Ready(lyrics(true));
+        let stored = service
+            .complete_revalidation(
+                "track",
+                result(upgraded.clone(), Some("lrc.red")),
+                fetched_at() + LINE_SYNCED_REFRESH_INTERVAL,
+            )
+            .expect("upgrade persisted");
+        assert_eq!(stored.status, upgraded);
+        assert_eq!(service.pending, Some(upgraded));
     }
 
     #[test]
