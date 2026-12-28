@@ -4,8 +4,8 @@
 # real app bundle.
 #
 # Usage: scripts/build-app.sh [TARGET]
-# TARGET is an optional Rust target triple, for example x86_64-apple-darwin to
-# build the Intel app on an Apple Silicon machine.
+# TARGET is an optional Rust target triple, for example aarch64-apple-darwin or
+# x86_64-apple-darwin to cross-build for the other architecture.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
