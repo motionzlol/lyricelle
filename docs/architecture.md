@@ -397,13 +397,11 @@ The adapter's metadata/timing frame for a track arrives together, so the
 duration is already available when lyrics are requested.
 
 **Active line, dots, and sweep.** `Lyrics::line_entry(i)` is
-`max(lines[i].start - LINE_LEAD, max lead end of all earlier lines)`, with
-`LINE_LEAD = 0.55 s`. `active_line(elapsed)` returns the latest line whose
-entry time has been reached (the first line owns the whole intro), so a line
-is never preempted before its own final lead word finishes. Backing vocals
-never delay the next line: a new line takes over at its own entry even if the
-previous line's backing vocal is still sounding. Contiguous lines hand off when
-the previous lead line ends.
+`lines[i].start - LINE_LEAD`, with `LINE_LEAD = 0.55 s`.
+`active_line(elapsed)` returns the latest line whose entry time has been
+reached (the first line owns the whole intro). A new line always takes over at
+its own entry, even if the previous line's main lyric or backing vocal is still
+sounding; earlier lines never delay it.
 
 `LyricLine::tail_end()` is `max(end, backing.end)` and is used for gap/dots
 decisions only. `active_content(elapsed, duration)` maps the position to

@@ -79,43 +79,27 @@ pub(crate) enum ActiveContent {
 }
 
 impl Lyrics {
-    /// Playback time at which line `index` may take over the display: up to
-    /// `LINE_LEAD` seconds before it is sung, but never before every earlier
-    /// line has finished.
+    /// Playback time at which line `index` takes over the display: `LINE_LEAD`
+    /// seconds before its first word. A newly starting line always wins, even
+    /// if the previous lead line or its backing vocal is still sounding.
     fn line_entry(&self, index: usize) -> f64 {
-        let line = &self.lines[index];
-        let lead_in = line.start - LINE_LEAD;
-        if index == 0 {
-            return lead_in;
-        }
-        let previous_end = self.lines[..index]
-            .iter()
-            .map(|line| line.end)
-            .fold(0.0, f64::max);
-        lead_in.max(previous_end)
+        self.lines[index].start - LINE_LEAD
     }
 
     /// Index of the line that owns `elapsed` seconds, ignoring dot breaks.
-    /// Entry is based on lead-line ends only, so a previous line's backing
-    /// vocal can never hold the display past the next line's entry.
+    /// A new line takes over at its own entry time, whether or not an earlier
+    /// line (lead or backing) is still playing.
     pub(crate) fn active_line(&self, elapsed: f64) -> Option<usize> {
         if self.lines.is_empty() || !elapsed.is_finite() {
             return None;
         }
         let mut current = None;
-        let mut max_end = 0.0f64;
         for (index, line) in self.lines.iter().enumerate() {
-            let entry = if index == 0 {
-                line.start - LINE_LEAD
-            } else {
-                (line.start - LINE_LEAD).max(max_end)
-            };
-            if index == 0 || elapsed >= entry {
+            if index == 0 || elapsed >= line.start - LINE_LEAD {
                 current = Some(index);
             } else {
                 break;
             }
-            max_end = max_end.max(line.end);
         }
         current
     }
@@ -266,21 +250,21 @@ mod tests {
     }
 
     #[test]
-    fn next_line_never_cuts_off_the_previous_lines_last_word() {
-        let lyrics = Lyrics {
+    fn new_line_takes_over_at_its_own_entry_even_if_the_previous_line_is_playing() {
+        let back_to_back = Lyrics {
             lines: vec![line(10.0, 15.0), line(15.04, 18.0)],
             word_synced: false,
         };
         assert_eq!(
-            lyrics.active_content(14.6, 30.0),
+            back_to_back.active_content(14.48, 30.0),
             Some(ActiveContent::Line(0))
         );
         assert_eq!(
-            lyrics.active_content(14.99, 30.0),
-            Some(ActiveContent::Line(0))
+            back_to_back.active_content(15.04 - LINE_LEAD, 30.0),
+            Some(ActiveContent::Line(1))
         );
         assert_eq!(
-            lyrics.active_content(15.0, 30.0),
+            back_to_back.active_content(15.0, 30.0),
             Some(ActiveContent::Line(1))
         );
 
@@ -289,11 +273,24 @@ mod tests {
             word_synced: false,
         };
         assert_eq!(
-            short_pause.active_content(14.99, 30.0),
+            short_pause.active_content(14.74, 30.0),
             Some(ActiveContent::Line(0))
         );
         assert_eq!(
-            short_pause.active_content(15.0, 30.0),
+            short_pause.active_content(14.75, 30.0),
+            Some(ActiveContent::Line(1))
+        );
+
+        let overlapping = Lyrics {
+            lines: vec![line(10.0, 15.0), line(12.0, 14.0)],
+            word_synced: false,
+        };
+        assert_eq!(
+            overlapping.active_content(11.44, 30.0),
+            Some(ActiveContent::Line(0))
+        );
+        assert_eq!(
+            overlapping.active_content(12.0 - LINE_LEAD, 30.0),
             Some(ActiveContent::Line(1))
         );
 
@@ -301,10 +298,6 @@ mod tests {
             lines: vec![line(10.0, 15.0), line(17.0, 19.0)],
             word_synced: false,
         };
-        assert_eq!(
-            medium_pause.active_content(16.0, 30.0),
-            Some(ActiveContent::Line(0))
-        );
         assert_eq!(
             medium_pause.active_content(16.44, 30.0),
             Some(ActiveContent::Line(0))
