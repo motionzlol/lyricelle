@@ -1,94 +1,76 @@
-# Lyricelle
+<h1 align="center">Lyricelle</h1>
 
-Word-by-word lyrics for the MacBook Touch Bar.
+<p align="center">
+  <strong>Word-by-word lyrics for the MacBook Touch Bar.</strong><br>
+  A permanent, system-modal bar that turns whatever is playing into an Apple Music–style sing-along — cover art, title, artist, playback time, and lyrics that light up as they are sung.
+</p>
 
-The bar shows the system's **Now Playing** track: a small album-cover box with
-the song title and artist at the **far left**, the current lyric line sweeping
-left to right in the middle like Apple Music, and the elapsed / total time
-(`0:15 / 3:42`) just left of a **✕** close button at the **far right**. New
-lyric lines slide and fade in shortly before they are sung. Tap anywhere left
-of **✕** to play/pause, swipe right for the next track, or swipe left for the
-previous track.
+<p align="center">
+  <img alt="Platform: macOS Touch Bar" src="https://img.shields.io/badge/platform-macOS%20Touch%20Bar-000000?style=flat-square&amp;logo=apple&amp;logoColor=white">
+  <img alt="Rust: zero dependencies" src="https://img.shields.io/badge/Rust-zero%20dependencies-dea584?style=flat-square&amp;logo=rust&amp;logoColor=white">
+  <img alt="Lyrics: lrc.red + LRCLIB" src="https://img.shields.io/badge/lyrics-lrc.red%20%2B%20LRCLIB-ff5c8a?style=flat-square">
+  <a href="docs/architecture.md"><img alt="Docs: architecture" src="https://img.shields.io/badge/docs-architecture-4c8dff?style=flat-square&amp;logo=readthedocs&amp;logoColor=white"></a>
+</p>
 
-![Lyricelle showing an album cover, song title, artist, word-by-word lyric line, and playback time on the Touch Bar](docs/touchbar.png)
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/touchbar-dark.gif">
+    <source media="(prefers-color-scheme: light)" srcset="docs/touchbar-light.gif">
+    <img src="docs/touchbar-light.gif" alt="Lyricelle on the Touch Bar: album cover, title and artist on the left, a word-by-word lyric line sweeping in the middle, elapsed and total time beside the close button on the right" width="100%">
+  </picture>
+</p>
+
+## Highlights
+
+- **Karaoke, not progress bars.** The current line uses the system font: sung words are bright white, unsung words are dim grey, and the boundary glides left to right tracking every word, syllable, and pause. When a line ends, the next one slides and fades in.
+- **Built for real songs.** Background vocals are kept inline in parentheses with their own timings. Overlong lines keep the same font size and scroll to follow the sweep. Instrumental intros, breaks, and outros of 4 seconds or more show three dots that fill smoothly once across the silence.
+- **Always there, never asleep.** The bar is system-modal, so it stays visible over every app. While it is shown, Lyricelle keeps the Touch Bar from dimming off; minimizing it to the ♪ Control Strip badge restores normal sleep.
+- **Uses every point of the bar.** The lyric area stretches between the actual title/artist text and the time label — typically 550–660 pt instead of a fixed strip.
+- **No setup, no dependencies.** Zero third-party Rust crates. Lyrics come from lrc.red with LRCLIB as a fallback; playback comes from macOS Now Playing and MediaRemote.
 
 ## Try it
 
-Requirements: a MacBook with a Touch Bar, a Rust toolchain, and the Xcode
-Command Line Tools (`codesign` and `plutil` are used to package the app).
+**Requirements**
+
+- A MacBook with a Touch Bar (developed and tested on macOS 26.7.5, MacBookPro16,1).
+- A player that reports to macOS Now Playing — Spotify, Apple Music, browser players, and most native players work.
+- A Rust toolchain and the Xcode Command Line Tools to build (`codesign` and `plutil` package the app).
+- An internet connection the first time each track is played so its lyrics can be fetched.
 
 ```sh
-./scripts/run.sh                    # show whatever is playing
-./scripts/run.sh "Nothing here"     # custom text when nothing is playing
+git clone https://github.com/motionzlol/lyricelle.git
+cd lyricelle
+./scripts/run.sh                 # show whatever is playing
+./scripts/run.sh "Nothing here"  # custom text when nothing is playing
 ```
 
-`run.sh` builds `build/Lyricelle.app`, stops any earlier copy, and runs the app
-in the foreground. **Ctrl-C** quits and removes the Touch Bar cleanly. The idle
-text defaults to `"Nothing playing"`.
+`run.sh` builds `build/Lyricelle.app`, replaces any earlier instance, and runs in the foreground. **Ctrl-C** quits and removes the bar cleanly. The idle text defaults to `"Nothing playing"`; `lyricelle --help` prints the CLI and signal reference.
 
-Play something in Spotify, Music, or any other app that reports to macOS Now
-Playing. The Touch Bar updates within about a second when the track or album
-cover changes; long titles are truncated at the tail. The elapsed time ticks
-locally while playing and holds while paused. An internet connection is needed
-the first time a track is played so its lyrics can be fetched.
+Play something in Spotify, Music, or any other app that reports to Now Playing. The Touch Bar updates within about a second when the track or album cover changes; long titles truncate at the tail. Elapsed time ticks locally while playing and holds while paused. Pausing freezes the time, sweep, and dots; seeking or skipping updates the bar immediately.
 
-## Lyrics
+### Build without running
 
-Lyricelle looks up synchronized lyrics automatically whenever the track changes
-and caches the result for the rest of the session.
+```sh
+./scripts/build-app.sh
+open build/Lyricelle.app
+pkill -TERM -f 'Lyricelle.app/Contents/MacOS/Lyricelle'   # quit the background copy
+```
 
-1. **lrc.red is the default source.** Lyricelle searches lrc.red, picks the
-   result whose title, artist, and duration best match the playing track, and
-   reads its word-timed TTML.
-2. **LRCLIB is the fallback.** If lrc.red has no matching word-synced entry,
-   Lyricelle tries LRCLIB by exact title/artist/album/duration and then by
-   search. Lyricsfile word timings are preferred; enhanced LRC is also parsed.
-3. **Word sync wins over line sync.** A line-synced entry is only shown if
-   neither provider has word timings for the track. In that case the line still
-   sweeps smoothly from left to right across its full duration.
-4. **Instrumental or missing lyrics** show `Instrumental` or
-   `No synced lyrics` in the lyric area; `Finding lyrics…` appears while a
-   lookup is in flight.
-5. **Long instrumental gaps** (intro, breaks, or outro of 4 seconds or more)
-   show Apple Music-style three dots. They fill smoothly from left to right
-   across the whole silence once, then stay lit until the next line arrives.
-
-The current line uses the system font (SF Pro, semibold 18 pt). Sung words are
-bright white and unsung words are dim grey; the boundary wipes left to right
-tracking each word's timing, including syllable-level timings and pauses.
-Background vocals are kept inline in parentheses with their own timings.
-A new line fades/slides in before its first word, while the old line fades out
-and moves up; the previous line always finishes its last word before the
-hand-off. Lines wider than the lyric area keep the same font size and scroll
-horizontally to follow the sweep instead of shrinking or wrapping. The lyric
-area stretches between the actual title/artist text and the time label, so
-short track info leaves more room for lyrics. Pausing freezes the time, sweep,
-and dots; seeking or skipping updates the displayed content immediately.
-
-Lyrics come from third-party community databases (lrc.red and LRCLIB); coverage
-and timing accuracy depend on their catalogs. Lookups run on a worker thread
-using the system's `/usr/bin/curl`, so a slow network never blocks the Touch
-Bar.
+Exit with a signal (`SIGTERM`, `SIGINT`, or `SIGHUP`) rather than `SIGKILL`: the app catches those, dismisses its modal Touch Bar, and stops its now-playing helper. A hard kill can leave the Touch Bar blank until `TouchBarServer` restarts and can orphan the helper until the next track change.
 
 ### Controls
 
 | Action | Result |
 |---|---|
+| **Tap** anywhere left of **✕** | Toggle play/pause |
 | **Swipe right** on the bar | Skip to the next track |
 | **Swipe left** on the bar | Go back to the previous track |
-| **Tap** anywhere left of **✕** | Toggle play/pause |
-| **✕** at the far right of the Touch Bar | Collapse the bar back to the Control Strip |
+| **✕** at the far right | Collapse the bar to the Control Strip |
 | **♪** in the Control Strip | Bring the Lyricelle bar back |
 | **Ctrl-C** in the terminal | Quit and dismiss the bar |
-| `SIGUSR1` | Show the bar |
-| `SIGUSR2` | Collapse the bar to the Control Strip |
+| `SIGUSR1` / `SIGUSR2` | Show / collapse the bar |
 
-Swipes need at least 20 pt of horizontal travel; the **✕** button is excluded
-from the gesture area, so tapping it only closes the bar.
-
-The bar is system-modal: it stays up when you switch apps. The **♪** badge is
-narrower than the app name on purpose, because the Control Strip truncates
-longer labels.
+Swipes need at least 20 pt of horizontal travel; the **✕** button sits outside the gesture area, so tapping it only closes the bar.
 
 From another terminal:
 
@@ -99,165 +81,72 @@ kill -USR1 "$PID"   # reopen it
 kill -TERM "$PID"   # quit for real
 ```
 
-### Build without running
+## How lyrics work
 
-```sh
-./scripts/build-app.sh
-open build/Lyricelle.app
-pkill -TERM -f 'Lyricelle.app/Contents/MacOS/Lyricelle'   # quit the background copy
-```
+Lyricelle looks up synchronized lyrics automatically whenever the track changes and caches the result for the rest of the session.
 
-Exit with a signal (`SIGTERM`, `SIGINT`, `SIGHUP`) rather than `SIGKILL`: the
-app catches those signals, dismisses its modal Touch Bar, and stops its
-now-playing helper. A hard kill can leave the Touch Bar blank until
-`TouchBarServer` restarts and can orphan the helper until the next track change.
+1. **lrc.red is the default source.** Lyricelle searches lrc.red, picks the result whose title, artist, and duration best match the playing track, and reads its word-timed TTML — including background-vocal (`ttm:role="x-bg"`) spans inline.
+2. **LRCLIB is the fallback.** If lrc.red has no matching word-synced entry, Lyricelle tries LRCLIB by exact title/artist/album/duration and then by search. Lyricsfile word timings are preferred; enhanced LRC is also parsed. Overlapping backing lines are folded into the lead line as parentheticals.
+3. **Word sync wins over line sync.** A line-synced entry is shown only if neither provider has word timings; it still sweeps smoothly left to right across the line's duration.
+4. **Every state has a place.** `Finding lyrics…` appears while a lookup is in flight; `Instrumental` and `No synced lyrics` are shown in the lyric area instead of leaving a stale line behind. Lookups run on a worker thread using the system's `/usr/bin/curl`, so a slow network never blocks the Touch Bar.
+5. **Long gaps breathe.** Intros, interludes, and outros of 4 seconds or more show three dots that fill once, slowly, over the whole silence.
+6. **Lines are never cut off.** The next line waits until the previous line's final word finishes before sliding in, so contiguous lines hand off exactly when the last word ends.
 
-`lyricelle --help` prints the CLI and signal reference.
+Lyrics come from third-party community databases; coverage and timing accuracy depend on their catalogs. Instrumental tracks are recognized when a provider marks them as such.
 
 ## Keeping the Touch Bar awake
 
-The Touch Bar normally dims and then switches off after about 30-75 seconds
-without input. While the bar is on screen, Lyricelle holds a display-sleep
-power assertion and refreshes user activity every 15 seconds so the Touch Bar
-stays lit and keeps updating with the lyrics. Minimizing the bar to the Control
-Strip (or quitting) releases both immediately, so normal sleep behavior returns
-when the bar is not shown. It uses public IOKit power-management APIs and needs
-no extra permissions.
+The Touch Bar normally dims and then switches off after roughly 30–75 seconds without input. While the bar is on screen, Lyricelle holds a display-sleep power assertion and refreshes user activity every 15 seconds, so the idle timer the Touch Bar follows never expires and lyrics keep sweeping. Minimizing the bar to the Control Strip (or quitting) releases both immediately so normal sleep resumes. This uses public IOKit power-management APIs and needs no extra permissions.
 
 ## Now Playing on modern macOS
 
-Since macOS 15.4, `mediaremoted` rejects MediaRemote reads from ordinary apps
-with `Operation not permitted`. Apple's `/usr/bin/perl` still carries the
-entitlement, so Lyricelle bundles a tiny helper dylib (`crates/adapter`) and
-runs it inside Perl:
+Since macOS 15.4, `mediaremoted` rejects MediaRemote reads from ordinary apps with `Operation not permitted`. Apple's `/usr/bin/perl` still carries the entitlement, so Lyricelle bundles a tiny helper dylib (`crates/adapter`) and runs it inside Perl:
 
 ```text
 /usr/bin/perl -MDynaLoader ... liblyricelle_adapter.dylib
         │  stdout: LYRICE01 metadata + artwork, LYRITM01 elapsed/duration/rate
         │  stdin:  P (previous) / T (toggle play-pause) / N (next)
         ▼
-src/now_playing.rs ──► main-loop timer ──► touchbar::set_now_playing
-                                        └─► touchbar::set_playback_timing
+src/now_playing/ ──► main-loop timer ──► touchbar::set_now_playing
+                                     └─► touchbar::set_playback_timing
 ```
 
-The adapter polls the system-wide now-playing dictionary every 500 ms. A
-metadata frame (title, artist, album, artwork bytes) is sent only when the track
-changes, so artwork crosses the pipe once per track. A tiny 32-byte timing frame
-is sent when playback starts/stops, when the duration appears, or when the
-position jumps (seek); between those events the app advances the displayed time
-locally with a monotonic clock. Gestures on the Touch Bar are interpreted by
-AppKit gesture recognizers in the app, and the resulting single-byte commands
-travel down the helper's stdin to `MRMediaRemoteSendCommand`.
+The adapter polls the system-wide now-playing dictionary every 500 ms. A metadata frame (title, artist, album, artwork bytes) is sent only when the track changes, so artwork crosses the pipe once per track. A tiny 32-byte timing frame is sent when playback starts or stops, when the duration appears, or when the position jumps on a seek; between those events the app advances the displayed time locally with a monotonic clock. Gestures on the Touch Bar are interpreted by AppKit gesture recognizers in the app, and the resulting single-byte commands travel down the helper's stdin to `MRMediaRemoteSendCommand`.
 
-If the helper cannot start or MediaRemote returns nothing, the bar simply stays
-on the placeholder cover with the idle text. This is a private-API workaround:
-it works on macOS 26.7.5 today but is not guaranteed to survive future releases.
+If the helper cannot start or MediaRemote returns nothing, the bar simply stays on the placeholder cover with the idle text.
 
 ## Project layout
 
 ```text
 src/
-  main.rs                 entry point: parse CLI, start the app, map errors to exit codes
-  config.rs               CLI parsing and usage text (+ unit tests)
-  app.rs                  NSApplication lifecycle, delegate callbacks, 0.1 s main tick, 60 fps lyric tick
-  signals.rs              async-signal-safe POSIX signal flags
-  sync.rs                 mutex locking that tolerates poisoned locks
-  now_playing/
-    mod.rs                helper process lifecycle, pending track/timing slots, commands
-    frames.rs             metadata and timing frame parser (+ tests)
+  main.rs, config.rs        CLI entry point and argument parsing
+  app.rs                    AppKit lifecycle, delegate callbacks, main tick, 60 fps lyric tick
+  signals.rs, sync.rs       async-signal-safe signal flags, poison-tolerant mutex helper
+  now_playing/              helper process, binary frame parser, playback commands
   lyrics/
-    mod.rs                module map and re-exports
-    model.rs              lyric model, active-line/dot/sweep math (+ tests)
-    service.rs            worker-thread lookup service, cache, request generations
-    http.rs               /usr/bin/curl GET wrapper and URL encoding (+ tests)
-    json.rs               dependency-free JSON reader for the two APIs (+ tests)
-    providers/
-      mod.rs              fetch orchestration and shared provider types
-      lrc_red.rs          lrc.red search and TTML fetch
-      lrclib.rs           LRCLIB get/search, cooldown handling
-      matching.rs         title/artist/duration candidate scoring (+ tests)
-    parse/
-      mod.rs              shared raw line model, finalization, backing-vocal merge
-      ttml.rs             lrc.red TTML parser (+ tests)
-      lyricsfile.rs       Lyricsfile YAML parser (+ tests)
-      lrc.rs              enhanced LRC fallback (+ tests)
+    model.rs, service.rs    lyric model, sweep/dot timing, worker lookup cache
+    parse/                  TTML, Lyricsfile YAML, and enhanced LRC parsers
+    providers/              lrc.red, LRCLIB, candidate matching
+    http.rs, json.rs        curl wrapper and dependency-free JSON reader
   touchbar/
-    mod.rs                bar policy, playback clock, dynamic regions, lifecycle
-    build.rs              AppKit construction of the bar views and strip item
-    track.rs              title/artist/cover updates and lyric-region sizing
-    time.rs               playback time formatting (+ tests)
-    awake.rs              keeps the Touch Bar from sleeping while the bar is shown (+ tests)
-    private.rs            guarded lookups of the private Touch Bar APIs
-    lyrics/
-      mod.rs              lyric state, slot transitions, 60 fps refresh
-      views.rs            lyric/dot AppKit view creation and property helpers
-      render.rs           slot rendering, clip/marquee math, dot brightness (+ tests)
-  objc.rs                 raw Objective-C/AppKit bindings, msg! macro, geometry, strings
-crates/
-  adapter/
-    src/lib.rs            entry points and poll/stream loop
-    src/ffi.rs            minimal Objective-C, libc, and libdispatch bindings
-    src/mediaremote.rs    MediaRemote loading, query block, snapshot queries
-    src/snapshot.rs       now-playing snapshot extraction, timing sanitization (+ tests)
-    src/protocol.rs       frame encoding and timing-change detection (+ tests)
-    src/commands.rs       stdin playback commands forwarded to MediaRemote (+ tests)
-packaging/
-  Info.plist              app bundle metadata (LSUIElement, bundle id, version)
-.github/workflows/
-  ci.yml                  fmt, clippy, tests, and app bundle build on macOS
-scripts/
-  build-app.sh            release build of app + adapter -> ad-hoc signed Lyricelle.app
-  run.sh                  build, replace an older instance, run in the foreground
-docs/
-  architecture.md         module boundaries, lifecycle, now-playing/lyrics data flow, UI details
-  touchbar.png            capture from a real Touch Bar
+    mod.rs, build.rs, ...   bar policy, AppKit views, metadata, time, keep-awake
+    lyrics/                 lyric/dot views, per-frame rendering, transitions
+    private.rs              guarded lookups of the private Touch Bar APIs
+  objc.rs                   raw Objective-C/AppKit bindings, msg! macro, geometry
+crates/adapter/             MediaRemote helper dylib loaded by /usr/bin/perl
+docs/                       architecture notes and Touch Bar captures (GIF + PNG poster)
+scripts/                    build-app.sh, run.sh
+packaging/Info.plist        bundle metadata (LSUIElement, bundle id, version)
 ```
 
-There are no third-party Rust crates. The app links only against system
-frameworks (`AppKit`, `Foundation`, `QuartzCore`, `objc`) and loads
-`DFRFoundation` / `MediaRemote` through private framework paths at runtime.
-Lyrics lookups shell out to the system `/usr/bin/curl`; parsing is done in
-plain Rust.
+There are no third-party Rust crates. The app links only against system frameworks (`AppKit`, `Foundation`, `QuartzCore`, `CoreGraphics`, `IOKit`, `objc`) and loads `DFRFoundation` / `MediaRemote` through private framework paths at runtime. See [docs/architecture.md](docs/architecture.md) for module boundaries, data flow, and design notes.
 
-## Private APIs
+## Private APIs and limitations
 
-- Touch Bar (background accessory ownership): `presentSystemModalTouchBar`,
-  `minimizeSystemModalTouchBar`, `dismissSystemModalTouchBar`,
-  `addSystemTrayItem:` / `removeSystemTrayItem:`,
-  `DFRElementSetControlStripPresenceForIdentifier`,
-  `DFRSystemModalShowsCloseBoxWhenFrontMost`.
-- Now Playing: `MediaRemote.framework` via the entitled Perl + adapter bridge
-  (`MRMediaRemoteGetNowPlayingInfo`, `MRMediaRemoteSendCommand`), plus the
-  `kMRMediaRemoteNowPlayingInfo*` metadata and timing keys.
+- **Touch Bar (background accessory ownership):** `presentSystemModalTouchBar:placement:systemTrayItemIdentifier:`, `minimizeSystemModalTouchBar:`, `dismissSystemModalTouchBar:`, `addSystemTrayItem:` / `removeSystemTrayItem:`, `DFRElementSetControlStripPresenceForIdentifier`, and `DFRSystemModalShowsCloseBoxWhenFrontMost`.
+- **Now Playing:** `MediaRemote.framework` through the entitled Perl + adapter bridge (`MRMediaRemoteGetNowPlayingInfo`, `MRMediaRemoteSendCommand`) and the `kMRMediaRemoteNowPlayingInfo*` metadata and timing keys.
 
-Every private symbol and method is resolved defensively. Missing Touch Bar
-hooks abort startup with a readable error; a missing or blocked now-playing
-source just leaves the placeholder visible. Fine for personal use, not suitable
-for the App Store. Tested on macOS 26.7.5 (MacBookPro16,1).
-
-## Lyrics timing notes
-
-- The sweep is driven by the same extrapolated playback clock as the time
-  label, so it stays smooth between adapter polls and freezes exactly when
-  paused.
-- Timing frames are anchored at the instant the reader thread receives them,
-  not at the next 0.1 s tick, and the lyric clock runs at 60 fps. The lyric
-  clock adds a small lead (0.28 s) so Touch Bar render/scanout latency does not
-  make the sweep trail the singer.
-- A line never gets cut off by the next line's lead-in: the hand-off waits
-  until the previous line's last word has finished. Contiguous lines therefore
-  change right at the previous line's end instead of half a second earlier.
-- lrc.red background-vocal spans (`ttm:role="x-bg"`) are included inline in
-  parentheses, and overlapping backing lines from Lyricsfile/LRC are folded
-  into the lead line rather than replacing it.
-- If a track has no word-synced entry, a line-synced entry is used with a
-  linear sweep across the line. Instrumental and unavailable states are shown
-  in the lyric area rather than leaving a stale line behind.
-- Network lookup failures degrade to `No synced lyrics`; playback, time, and
-  transport gestures keep working.
-
-See [docs/architecture.md](docs/architecture.md) for the module details and
-data flow.
+Every private symbol and method is resolved defensively. Missing Touch Bar hooks abort startup with a readable error; a missing or blocked now-playing source just leaves the placeholder visible. This is a private-API workaround that works on macOS 26.7.5 today but is not guaranteed to survive future releases. It is fine for personal use and not suitable for the App Store.
 
 ## Development checks
 
@@ -267,3 +156,7 @@ cargo clippy --workspace --release --all-targets -- -D warnings
 cargo test --workspace
 ./scripts/run.sh
 ```
+
+Unit tests cover CLI parsing, frame parsing, lyric parsing and timing math, candidate matching, rendering math, time formatting, and keep-awake scheduling. The workflow in `.github/workflows/ci.yml` runs the same checks and builds the app bundle on macOS for every push.
+
+<p align="center"><sub>Lyrics from <a href="https://lrc.red">lrc.red</a> and <a href="https://lrclib.net">LRCLIB</a>. Not affiliated with Apple.</sub></p>
