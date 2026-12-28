@@ -104,7 +104,7 @@ impl DfrBrightness {
             return None;
         }
         let display_id = unsafe { (api.get_display_id)(client, sel(c"getDFRDisplayID")) };
-        if display_id < 2 {
+        if display_id <= 0 {
             msg!((), (), client, c"release");
             return None;
         }
@@ -128,25 +128,30 @@ impl DfrBrightness {
         }
         self.last_check = Some(now);
         let step = unsafe { (self.api.get_dimming_step)(self.client, sel(c"getDimmingStep")) };
-        if !needs_restore(step) {
+        if step == STEP_NORMAL {
             self.failures = 0;
             return true;
         }
-        let mut ok = false;
-        unsafe {
-            if step >= STEP_OFF {
-                if let Some(turn_on) = self.api.turn_on {
-                    ok = bool_from_c((turn_on)(self.client, sel(c"turnOn")));
-                }
-            }
-            let dimmed = (self.api.dim_to_step)(
+        if !needs_restore(step) {
+            self.failures += 1;
+            return self.failures < MAX_RESTORE_FAILURES;
+        }
+        let ok = unsafe {
+            let turned_on = if step >= STEP_OFF {
+                self.api
+                    .turn_on
+                    .is_none_or(|turn_on| bool_from_c((turn_on)(self.client, sel(c"turnOn"))))
+            } else {
+                true
+            };
+            let dimmed = bool_from_c((self.api.dim_to_step)(
                 self.client,
                 sel(c"dimToStep:withPeriod:"),
                 STEP_NORMAL,
                 0.0,
-            );
-            ok = ok || bool_from_c(dimmed);
-        }
+            ));
+            turned_on && dimmed
+        };
         if ok {
             self.failures = 0;
             true
@@ -182,6 +187,7 @@ mod tests {
     #[test]
     fn only_dimmed_or_off_steps_need_restore() {
         assert!(!needs_restore(0));
+        assert!(!needs_restore(-1));
         assert!(!needs_restore(STEP_NORMAL));
         assert!(needs_restore(2));
         assert!(needs_restore(3));
