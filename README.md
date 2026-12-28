@@ -20,14 +20,14 @@ Lyricelle puts the song you're listening to on your MacBook's Touch Bar and keep
 
 Tap to play or pause, swipe right for the next track, or swipe left to go back. Switch apps and the bar stays put. When you don't need it, press ✕ and it folds into the Control Strip as a small **♪** until you tap it again.
 
-| | |
+| Feature | Details |
 |:--|:--|
 | **Word-by-word sweep** | Each word lights up as it's sung, and background vocals in parentheses get their own timing. |
 | **Long lines scroll** | The line slides sideways so the sweep stays in view instead of shrinking the text. |
 | **Instrumental breaks** | Intros, interludes, and outros become three slowly filling dots. |
 | **Any Now Playing app** | Works with Spotify, Apple Music, and anything else that reports to macOS Now Playing. |
 | **Keeps the bar awake** | Keeps the Touch Bar lit while a song plays and the bar is open, and lets it sleep when you pause, collapse, or quit. |
-| **Offline replays** | Lyrics are cached on disk, so songs you've played before work without a connection. |
+| **Offline replays** | Lyrics that have been found are cached on disk, so songs you've played before work without a connection. |
 
 ## Install
 
@@ -62,7 +62,7 @@ While Lyricelle is running, a **♪** icon appears in the menu bar. Its menu has
 
 Lyricelle looks up lyrics from two community databases: [lrc.red](https://lrc.red) first for word-level timings, then [LRCLIB](https://lrclib.net) as a fallback. Songs with line-level timings still get a smooth sweep across the line. Instrumental tracks show *Instrumental*, and tracks without synced lyrics show *No synced lyrics*.
 
-Fetched lyrics are cached on disk under `~/Library/Caches/lyricelle/lyrics/`, so replays and songs you've played before work without a connection. A line-only result is refreshed in the background once a day, so a cached song can pick up word-by-word timing if a provider adds it later. If a lookup fails because of a temporary network or provider problem, the bar shows *Could not load lyrics* and retries automatically with a short backoff while the track stays current.
+Lyrics and instrumental results are cached on disk under `~/Library/Caches/lyricelle/lyrics/`, so replays work without a connection. A line-only result is refreshed in the background once a day, so a cached song can pick up word-by-word timing if a provider adds it later. If a lookup fails because of a temporary network or provider problem, the bar shows *Could not load lyrics* and retries automatically with a short backoff while the track stays current.
 
 ## Troubleshooting
 
