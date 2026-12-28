@@ -4,6 +4,7 @@
 //! fallback. Results are cached per track and only the newest request may
 //! publish an update.
 
+mod cache;
 mod http;
 mod json;
 mod model;
