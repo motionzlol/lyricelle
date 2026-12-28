@@ -1,0 +1,18 @@
+[workspace]
+members = ["crates/adapter"]
+default-members = [".", "crates/adapter"]
+
+[package]
+name = "lyricelle"
+version = "0.1.0"
+edition = "2021"
+description = "Word-by-word lyrics on the MacBook Touch Bar"
+publish = false
+
+[dependencies]
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1
+panic = "abort"

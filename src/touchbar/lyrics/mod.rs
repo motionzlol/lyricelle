@@ -1,0 +1,417 @@
+//! Lyric area of the Touch Bar: one sweeping line or a three-dot instrumental
+//! break, shown in two alternating slots that cross-fade on content changes.
+//! Each line slot stacks a dim base label and a white label clipped to the
+//! sweep head.
+
+mod render;
+mod views;
+
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use crate::lyrics::{ActiveContent, Lyrics, LyricsStatus};
+use crate::objc::{self, msg, Id};
+use crate::sync::lock_or_recover;
+
+use crate::touchbar::build::set_label_text;
+use render::{ease_out_cubic, load_content, render_slot};
+pub(super) use views::build;
+use views::{begin_layer_transaction, commit_layer_transaction, set_hidden};
+
+const FONT_SIZE: f64 = 18.0;
+const FONT_WEIGHT_SEMIBOLD: f64 = 0.3;
+
+/// Three 13 pt-spaced, 8 pt dots, like Apple Music's instrumental mark.
+const DOT_DIAMETER: f64 = 8.0;
+const DOT_SPACING: f64 = 13.0;
+const DOT_CENTER_Y: f64 = 15.0;
+/// Width of the soft sweep front that brightens the dots, in dot spacings.
+const DOT_FRONT_WIDTH: f64 = 0.62;
+
+const TEXT_Y: f64 = 3.0;
+const TEXT_HEIGHT: f64 = 24.0;
+const BASE_TEXT_WHITE: f64 = 0.36;
+const BRIGHT_TEXT_WHITE: f64 = 1.0;
+const STATUS_TEXT_WHITE: f64 = 0.42;
+const STATUS_FONT_SIZE: f64 = 14.0;
+const STATUS_FONT_WEIGHT_MEDIUM: f64 = 0.23;
+
+const ALIGN_CENTER: i64 = 2;
+const LINE_BREAK_CLIPPING: i64 = 2;
+
+/// Content transition duration; must stay below `lyrics::LINE_LEAD`.
+const TRANSITION_SECONDS: f64 = 0.42;
+const SLIDE_DISTANCE: f64 = 8.0;
+/// Transition timing: outgoing content leaves by 42%, incoming enters after 30%.
+const EXIT_PORTION: f64 = 0.42;
+const ENTER_DELAY: f64 = 0.30;
+
+/// Fraction of the region left of the sweep head while a long line scrolls.
+const HORIZONTAL_FOCUS: f64 = 0.62;
+const END_PADDING: f64 = 8.0;
+/// Extra label width for AppKit cell padding; without it the last glyph clips.
+const LABEL_EXTRA_WIDTH: f64 = 16.0;
+/// Pixels the bright clip leads the sweep head to avoid clipping glyph overhang.
+const SWEEP_REVEAL_PAD: f64 = 5.0;
+/// Minimum spare width before a line is centered instead of scrolled.
+const FIT_MARGIN: f64 = 12.0;
+const SCROLL_END_SLACK: f64 = 4.0;
+
+const STATUS_LOADING: &str = "Finding lyrics…";
+const STATUS_UNAVAILABLE: &str = "No synced lyrics";
+const STATUS_INSTRUMENTAL: &str = "Instrumental";
+
+struct LineLayout {
+    font: Id,
+    width: f64,
+    /// Width of every character prefix (`prefix[0] == 0`).
+    prefix: Vec<f64>,
+}
+
+// AppKit objects are only used on the main thread; the mutex is for Send.
+unsafe impl Send for LineLayout {}
+
+#[derive(Clone, Copy)]
+struct SlotUi {
+    container: Id,
+    base_label: Id,
+    clip_view: Id,
+    bright_label: Id,
+    dots: [Id; 3],
+}
+
+unsafe impl Send for SlotUi {}
+
+struct SlotRender {
+    content: Option<ActiveContent>,
+    layout: Option<LineLayout>,
+    hidden: bool,
+    clip_hidden: bool,
+    shown_alpha: f64,
+    shown_y: f64,
+    shown_x: f64,
+    shown_clip: f64,
+    shown_dots_center: f64,
+    dot_whites: [f64; 3],
+}
+
+impl SlotRender {
+    fn empty() -> Self {
+        Self {
+            content: None,
+            layout: None,
+            hidden: true,
+            clip_hidden: true,
+            shown_alpha: f64::NAN,
+            shown_y: f64::NAN,
+            shown_x: f64::NAN,
+            shown_clip: f64::NAN,
+            shown_dots_center: f64::NAN,
+            dot_whites: [f64::NAN; 3],
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Transition {
+    from_slot: Option<usize>,
+    from: Option<ActiveContent>,
+    to_slot: usize,
+    to: ActiveContent,
+    started: Instant,
+}
+
+struct PanelUi {
+    slots: [SlotUi; 2],
+    status_label: Id,
+    status_font: Id,
+}
+
+unsafe impl Send for PanelUi {}
+
+struct LyricUi {
+    panel: PanelUi,
+    status: Arc<LyricsStatus>,
+    region_x: f64,
+    region_width: f64,
+    rest_slot: Option<usize>,
+    rest_content: Option<ActiveContent>,
+    transition: Option<Transition>,
+    slots: [SlotRender; 2],
+    status_text: String,
+    status_hidden: bool,
+}
+
+static LYRIC: Mutex<Option<LyricUi>> = Mutex::new(None);
+
+/// Creates the lyric views inside `surface`.
+/// Moves/resizes the lyric area. Slot frames are relative to the region, so
+/// the next `refresh` re-applies them.
+pub(super) fn set_region(region_x: f64, region_width: f64) {
+    let mut guard = lock_or_recover(&LYRIC);
+    let Some(ui) = guard.as_mut() else {
+        return;
+    };
+    let region_x = region_x.max(0.0);
+    let region_width = region_width.max(40.0);
+    if (ui.region_x - region_x).abs() < 0.01 && (ui.region_width - region_width).abs() < 0.01 {
+        return;
+    }
+    ui.region_x = region_x;
+    ui.region_width = region_width;
+    for slot in &mut ui.slots {
+        slot.shown_x = f64::NAN;
+        slot.shown_clip = f64::NAN;
+        slot.shown_y = f64::NAN;
+        slot.shown_dots_center = f64::NAN;
+    }
+    unsafe {
+        begin_layer_transaction();
+        msg!(
+            (),
+            (objc::CGRect),
+            ui.panel.status_label,
+            c"setFrame:",
+            objc::rect(region_x, TEXT_Y, region_width, TEXT_HEIGHT)
+        );
+        commit_layer_transaction();
+    }
+}
+
+/// Sets the lyrics state and hides the current content until the next `refresh`.
+pub(super) fn set_status(status: LyricsStatus) {
+    let mut guard = lock_or_recover(&LYRIC);
+    let Some(ui) = guard.as_mut() else {
+        return;
+    };
+    ui.status = Arc::new(status);
+    ui.rest_slot = None;
+    ui.rest_content = None;
+    ui.transition = None;
+    for slot in &mut ui.slots {
+        slot.content = None;
+        slot.layout = None;
+    }
+    unsafe {
+        begin_layer_transaction();
+        hide_all_slots(ui);
+        hide_status_label(ui);
+        commit_layer_transaction();
+    }
+}
+
+/// Resets the lyric views when the Touch Bar is torn down.
+pub(super) fn reset() {
+    let mut guard = lock_or_recover(&LYRIC);
+    let Some(ui) = guard.as_mut() else {
+        return;
+    };
+    ui.status = Arc::new(LyricsStatus::Idle);
+    ui.rest_slot = None;
+    ui.rest_content = None;
+    ui.transition = None;
+    for slot in &mut ui.slots {
+        slot.content = None;
+        slot.layout = None;
+    }
+    unsafe {
+        begin_layer_transaction();
+        hide_all_slots(ui);
+        hide_status_label(ui);
+        commit_layer_transaction();
+    }
+}
+
+/// Advances the sweep, dots, marquee, and transitions for the current clock.
+pub(super) fn refresh(elapsed: Option<f64>, duration: f64, now: Instant) {
+    let mut guard = lock_or_recover(&LYRIC);
+    let Some(ui) = guard.as_mut() else {
+        return;
+    };
+    let status = Arc::clone(&ui.status);
+
+    unsafe {
+        begin_layer_transaction();
+        match &*status {
+            LyricsStatus::Ready(lyrics) => {
+                hide_status_label(ui);
+                refresh_ready(ui, lyrics, elapsed.unwrap_or(0.0), duration, now);
+            }
+            LyricsStatus::Loading => {
+                hide_all_slots(ui);
+                show_status_label(ui, STATUS_LOADING);
+            }
+            LyricsStatus::Instrumental => {
+                hide_all_slots(ui);
+                show_status_label(ui, STATUS_INSTRUMENTAL);
+            }
+            LyricsStatus::Unavailable => {
+                hide_all_slots(ui);
+                show_status_label(ui, STATUS_UNAVAILABLE);
+            }
+            LyricsStatus::Idle => {
+                hide_all_slots(ui);
+                hide_status_label(ui);
+            }
+        }
+        commit_layer_transaction();
+    }
+}
+
+unsafe fn refresh_ready(
+    ui: &mut LyricUi,
+    lyrics: &Lyrics,
+    elapsed: f64,
+    duration: f64,
+    now: Instant,
+) {
+    let Some(target) = lyrics.active_content(elapsed, duration) else {
+        hide_all_slots(ui);
+        ui.rest_slot = None;
+        ui.rest_content = None;
+        ui.transition = None;
+        return;
+    };
+
+    if let Some(transition) = ui.transition {
+        if target != transition.to {
+            // Content changed mid-transition (seek or rapid line): settle on what
+            // was entering and animate from there.
+            ui.rest_slot = Some(transition.to_slot);
+            ui.rest_content = Some(transition.to);
+            ui.transition = None;
+            if let Some(from) = transition.from_slot {
+                if from != transition.to_slot {
+                    hide_slot(ui, from);
+                }
+            }
+        } else {
+            let raw = now
+                .saturating_duration_since(transition.started)
+                .as_secs_f64()
+                / TRANSITION_SECONDS.max(0.001);
+            if raw < 1.0 {
+                render_transition(ui, lyrics, elapsed, transition, now);
+                return;
+            }
+            ui.rest_slot = Some(transition.to_slot);
+            ui.rest_content = Some(transition.to);
+            ui.transition = None;
+            if let Some(from) = transition.from_slot {
+                if from != transition.to_slot {
+                    hide_slot(ui, from);
+                }
+            }
+        }
+    }
+
+    if ui.rest_content != Some(target) {
+        let from_slot = ui.rest_slot.filter(|_| ui.rest_content.is_some());
+        let from_content = ui.rest_content;
+        let to_slot = from_slot.map(|slot| 1 - slot).unwrap_or(0);
+        if !load_content(ui, to_slot, target, lyrics) {
+            hide_slot(ui, to_slot);
+            ui.rest_slot = None;
+            ui.rest_content = None;
+            return;
+        }
+        let transition = Transition {
+            from_slot,
+            from: from_content,
+            to_slot,
+            to: target,
+            started: now,
+        };
+        ui.transition = Some(transition);
+        render_transition(ui, lyrics, elapsed, transition, now);
+        return;
+    }
+
+    if let (Some(slot), Some(content)) = (ui.rest_slot, ui.rest_content) {
+        render_slot(ui, slot, content, lyrics, elapsed, 1.0, 0.0);
+        hide_slot(ui, 1 - slot);
+    }
+}
+
+unsafe fn render_transition(
+    ui: &mut LyricUi,
+    lyrics: &Lyrics,
+    elapsed: f64,
+    transition: Transition,
+    now: Instant,
+) {
+    let raw = (now
+        .saturating_duration_since(transition.started)
+        .as_secs_f64()
+        / TRANSITION_SECONDS.max(0.001))
+    .clamp(0.0, 1.0);
+    let leave_progress = (raw / EXIT_PORTION).clamp(0.0, 1.0);
+    let leave = leave_progress * leave_progress * (3.0 - 2.0 * leave_progress);
+    let enter_progress = ((raw - ENTER_DELAY) / (1.0 - ENTER_DELAY)).clamp(0.0, 1.0);
+    let enter = ease_out_cubic(enter_progress);
+
+    if let (Some(slot), Some(content)) = (transition.from_slot, transition.from) {
+        render_slot(
+            ui,
+            slot,
+            content,
+            lyrics,
+            elapsed,
+            1.0 - leave,
+            SLIDE_DISTANCE * leave,
+        );
+    }
+    render_slot(
+        ui,
+        transition.to_slot,
+        transition.to,
+        lyrics,
+        elapsed,
+        enter,
+        -SLIDE_DISTANCE * (1.0 - enter),
+    );
+}
+
+unsafe fn hide_slot(ui: &mut LyricUi, slot_index: usize) {
+    let slot_ui = ui.panel.slots[slot_index];
+    let slot = &mut ui.slots[slot_index];
+    if !slot.hidden {
+        set_hidden(slot_ui.container, true);
+        slot.hidden = true;
+    }
+    if !slot.clip_hidden {
+        set_hidden(slot_ui.clip_view, true);
+        slot.clip_hidden = true;
+    }
+}
+
+unsafe fn hide_all_slots(ui: &mut LyricUi) {
+    hide_slot(ui, 0);
+    hide_slot(ui, 1);
+}
+
+unsafe fn show_status_label(ui: &mut LyricUi, text: &str) {
+    if ui.status_text != text {
+        set_label_text(ui.panel.status_label, text);
+        ui.status_text.clear();
+        ui.status_text.push_str(text);
+    }
+    if ui.status_hidden {
+        msg!(
+            (),
+            (Id),
+            ui.panel.status_label,
+            c"setFont:",
+            ui.panel.status_font
+        );
+        set_hidden(ui.panel.status_label, false);
+        ui.status_hidden = false;
+    }
+}
+
+unsafe fn hide_status_label(ui: &mut LyricUi) {
+    if !ui.status_hidden {
+        set_hidden(ui.panel.status_label, true);
+        ui.status_hidden = true;
+    }
+}

@@ -1,0 +1,12 @@
+[package]
+name = "lyricelle-adapter"
+version = "0.1.0"
+edition = "2021"
+description = "MediaRemote helper loaded by /usr/bin/perl for Lyricelle"
+publish = false
+
+[lib]
+name = "lyricelle_adapter"
+crate-type = ["cdylib"]
+
+[dependencies]
