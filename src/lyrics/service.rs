@@ -83,12 +83,25 @@ pub(crate) fn request(track: &Track, duration: f64) -> Lookup {
         if let Some(status) = service.cache.get(&key).cloned() {
             return Lookup::Ready(status);
         }
-        if let Some(status) = super::cache::load(&key) {
-            service.cache.insert(key.clone(), status.clone());
-            return Lookup::Ready(status);
-        }
         service.generation
     };
+
+    // Read the disk cache without holding `SERVICE`, so a slow filesystem can
+    // never block the main thread's lyrics status updates.
+    if let Some(status) = super::cache::load(&key) {
+        let mut service = lock_or_recover(&SERVICE);
+        let is_current = service.generation == generation
+            && service.current_key.as_deref() == Some(key.as_str());
+        if service.cache.len() >= MAX_CACHE_ENTRIES {
+            service.cache.clear();
+        }
+        service.cache.insert(key, status.clone());
+        return if is_current {
+            Lookup::Ready(status)
+        } else {
+            Lookup::Unchanged
+        };
+    }
 
     let track = track.clone();
     let worker_key = key.clone();

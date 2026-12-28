@@ -149,12 +149,20 @@ fn encode_entry(key: &str, status: &LyricsStatus) -> Option<Vec<u8>> {
     match status {
         LyricsStatus::Instrumental => out.push(TAG_INSTRUMENTAL),
         LyricsStatus::Ready(lyrics) => {
+            if lyrics.lines.len() > MAX_LINES {
+                return None;
+            }
             out.push(TAG_READY);
             out.push(u8::from(lyrics.word_synced));
             let line_count = u32::try_from(lyrics.lines.len()).ok()?;
             out.extend_from_slice(&line_count.to_le_bytes());
             for line in &lyrics.lines {
-                if line.text.len() > MAX_TEXT_BYTES {
+                if line.text.len() > MAX_TEXT_BYTES
+                    || !line.start.is_finite()
+                    || !line.end.is_finite()
+                    || line.end < line.start
+                    || line.words.len() > MAX_WORDS_PER_LINE
+                {
                     return None;
                 }
                 out.extend_from_slice(&line.start.to_le_bytes());
@@ -162,9 +170,18 @@ fn encode_entry(key: &str, status: &LyricsStatus) -> Option<Vec<u8>> {
                 let text_len = u32::try_from(line.text.len()).ok()?;
                 out.extend_from_slice(&text_len.to_le_bytes());
                 out.extend_from_slice(line.text.as_bytes());
+                let char_count = line.text.chars().count();
                 let word_count = u32::try_from(line.words.len()).ok()?;
                 out.extend_from_slice(&word_count.to_le_bytes());
                 for word in &line.words {
+                    if word.char_start > word.char_end
+                        || word.char_end > char_count
+                        || !word.start.is_finite()
+                        || !word.end.is_finite()
+                        || word.end < word.start
+                    {
+                        return None;
+                    }
                     out.extend_from_slice(&u64::try_from(word.char_start).ok()?.to_le_bytes());
                     out.extend_from_slice(&u64::try_from(word.char_end).ok()?.to_le_bytes());
                     out.extend_from_slice(&word.start.to_le_bytes());
@@ -371,13 +388,51 @@ mod tests {
         let key = "key";
         let mut bad = sample_lyrics();
         bad.lines[0].words[0].end = f64::NAN;
-        let encoded = encode_entry(key, &LyricsStatus::Ready(bad)).unwrap();
-        assert!(decode_entry(key, &encoded).is_none());
+        assert!(encode_entry(key, &LyricsStatus::Ready(bad)).is_none());
 
         let mut bad = sample_lyrics();
         bad.lines[0].words[0].char_end = 99;
-        let encoded = encode_entry(key, &LyricsStatus::Ready(bad)).unwrap();
-        assert!(decode_entry(key, &encoded).is_none());
+        assert!(encode_entry(key, &LyricsStatus::Ready(bad)).is_none());
+
+        let mut bad = sample_lyrics();
+        bad.lines[0].end = 0.5;
+        assert!(encode_entry(key, &LyricsStatus::Ready(bad)).is_none());
+
+        let mut bad = sample_lyrics();
+        bad.lines[0].words[0].start = f64::INFINITY;
+        assert!(encode_entry(key, &LyricsStatus::Ready(bad)).is_none());
+    }
+
+    #[test]
+    fn prune_removes_the_oldest_entries() {
+        use super::{prune, MAX_DISK_ENTRIES};
+        use std::time::{Duration, SystemTime};
+
+        let dir = temp_dir("prune");
+        let total = MAX_DISK_ENTRIES + 4;
+        for index in 0..total {
+            let path = dir.join(format!("x{index}.lyr"));
+            let file = fs::File::create(&path).unwrap();
+            file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(index as u64))
+                .unwrap();
+        }
+        fs::write(dir.join("keep.tmp"), b"not an entry").unwrap();
+
+        prune(&dir);
+
+        let remaining: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".lyr"))
+            .collect();
+        assert_eq!(remaining.len(), MAX_DISK_ENTRIES);
+        for index in 0..4 {
+            assert!(!dir.join(format!("x{index}.lyr")).exists());
+        }
+        assert!(dir.join(format!("x{}.lyr", total - 1)).exists());
+        assert!(dir.join("keep.tmp").exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
