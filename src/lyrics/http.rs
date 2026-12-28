@@ -98,13 +98,23 @@ pub(crate) fn get(
         .map_err(|error| format!("could not run curl: {error}"))?;
 
     let stderr = child.stderr.take();
-    let stderr_reader = thread::spawn(move || {
-        let mut collected = Vec::new();
-        if let Some(stderr) = stderr {
-            let _ = stderr.take(MAX_STDERR_BYTES).read_to_end(&mut collected);
-        }
-        collected
-    });
+    let stderr_reader =
+        match thread::Builder::new()
+            .name("curl-stderr".to_owned())
+            .spawn(move || {
+                let mut collected = Vec::new();
+                if let Some(stderr) = stderr {
+                    let _ = stderr.take(MAX_STDERR_BYTES).read_to_end(&mut collected);
+                }
+                collected
+            }) {
+            Ok(handle) => handle,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("could not start the curl stderr reader: {error}"));
+            }
+        };
 
     // Curl before 8.4 ignores --max-filesize for unknown-length responses, so
     // enforce the cap while streaming instead of buffering everything first.

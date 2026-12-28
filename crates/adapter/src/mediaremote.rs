@@ -1,16 +1,13 @@
 //! MediaRemote lookup, async query block, and snapshot querying.
 
 use std::ffi::{c_int, c_void, CStr};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
-use crate::ffi::{
-    _NSConcreteGlobalBlock, dispatch_get_global_queue, dispatch_semaphore_create,
-    dispatch_semaphore_signal, dispatch_semaphore_wait, dispatch_time, dlopen, dlsym, Id, RTLD_NOW,
-};
+use crate::ffi::{_NSConcreteStackBlock, dispatch_get_global_queue, dlopen, dlsym, Id, RTLD_NOW};
 use crate::snapshot::{extract_snapshot, lock_or_recover, Snapshot};
 
-const QUERY_TIMEOUT_NS: i64 = 2_000_000_000;
-const DISPATCH_TIME_NOW: u64 = 0;
+const QUERY_TIMEOUT: Duration = Duration::from_secs(2);
 
 const MEDIA_REMOTE_PATH: &CStr =
     c"/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote";
@@ -37,101 +34,105 @@ unsafe impl Sync for MediaRemote {}
 
 static MEDIA_REMOTE: OnceLock<Option<MediaRemote>> = OnceLock::new();
 
-/// Block ABI for the global `void (^)(CFDictionaryRef)` callback.
-const BLOCK_IS_GLOBAL: i32 = 1 << 28;
-
+/// Block ABI descriptor for a `void (^)(CFDictionaryRef)` block.
 #[repr(C)]
-struct BlockDescriptor {
+struct QueryBlockDescriptor {
     reserved: u64,
     size: u64,
 }
 
+/// A stack block carrying the generation of the query that issued it. The
+/// MediaRemote API copies the block before returning, and every copy keeps the
+/// captured `generation`; the callback uses it to discard replies from
+/// queries that already timed out.
 #[repr(C)]
-struct GetInfoBlock {
+struct QueryBlock {
     isa: *const c_void,
     flags: i32,
     reserved: i32,
-    invoke: unsafe extern "C" fn(*const GetInfoBlock, *const c_void),
-    descriptor: *const BlockDescriptor,
+    invoke: unsafe extern "C" fn(*const QueryBlock, *const c_void),
+    descriptor: *const QueryBlockDescriptor,
+    generation: u64,
 }
 
-// The block is immutable and lives for the whole process.
-unsafe impl Send for GetInfoBlock {}
-unsafe impl Sync for GetInfoBlock {}
-
-static GET_INFO_DESCRIPTOR: BlockDescriptor = BlockDescriptor {
+static QUERY_BLOCK_DESCRIPTOR: QueryBlockDescriptor = QueryBlockDescriptor {
     reserved: 0,
-    size: std::mem::size_of::<GetInfoBlock>() as u64,
+    size: std::mem::size_of::<QueryBlock>() as u64,
 };
 
-static GET_INFO_BLOCK: OnceLock<GetInfoBlock> = OnceLock::new();
-
-fn get_info_block() -> &'static GetInfoBlock {
-    GET_INFO_BLOCK.get_or_init(|| GetInfoBlock {
-        isa: unsafe { &_NSConcreteGlobalBlock as *const c_void },
-        flags: BLOCK_IS_GLOBAL,
-        reserved: 0,
-        invoke: get_info_callback,
-        descriptor: &GET_INFO_DESCRIPTOR,
-    })
+#[derive(Default)]
+struct MailboxState {
+    generation: u64,
+    active: bool,
+    result: Option<Snapshot>,
 }
 
-/// The shared callback mailbox for MediaRemote queries.
+/// The shared mailbox for MediaRemote queries.
 pub(crate) struct QueryInbox {
-    semaphore: *mut c_void,
-    result: Mutex<Option<Snapshot>>,
+    state: Mutex<MailboxState>,
+    changed: Condvar,
 }
-
-// The semaphore handle is owned by the process-wide inbox.
-unsafe impl Send for QueryInbox {}
-unsafe impl Sync for QueryInbox {}
 
 impl QueryInbox {
-    fn create() -> Option<Self> {
-        let semaphore = unsafe { dispatch_semaphore_create(0) };
-        if semaphore.is_null() {
-            return None;
+    fn create() -> Self {
+        Self {
+            state: Mutex::new(MailboxState::default()),
+            changed: Condvar::new(),
         }
-        Some(Self {
-            semaphore,
-            result: Mutex::new(None),
-        })
     }
 
-    /// Drains any signal left by a callback that arrived after an earlier
-    /// query timed out, then clears the stored result.
-    fn begin(&self) {
+    /// Starts a new query generation. Replies tagged with an older generation
+    /// are dropped, so a slow callback cannot be mistaken for a fresh reply.
+    fn begin(&self) -> u64 {
+        let mut state = lock_or_recover(&self.state);
+        state.generation = state.generation.wrapping_add(1);
+        state.active = true;
+        state.result = None;
+        state.generation
+    }
+
+    fn deliver(&self, generation: u64, snapshot: Snapshot) {
+        let mut state = lock_or_recover(&self.state);
+        if !state.active || generation != state.generation {
+            return;
+        }
+        state.active = false;
+        state.result = Some(snapshot);
+        self.changed.notify_all();
+    }
+
+    /// Waits for the reply matching the latest `begin()`; `None` on timeout.
+    fn wait(&self, timeout: Duration) -> Option<Snapshot> {
+        let deadline = Instant::now().checked_add(timeout)?;
+        let mut state = lock_or_recover(&self.state);
         loop {
-            let signalled = unsafe { dispatch_semaphore_wait(self.semaphore, DISPATCH_TIME_NOW) };
-            if signalled != 0 {
-                break;
+            if let Some(snapshot) = state.result.take() {
+                return Some(snapshot);
+            }
+            if !state.active {
+                return None;
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                state.active = false;
+                return None;
+            };
+            let (guard, wait) = self
+                .changed
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = guard;
+            if wait.timed_out() && state.result.is_none() {
+                state.active = false;
+                return None;
             }
         }
-        *lock_or_recover(&self.result) = None;
-    }
-
-    fn deliver(&self, snapshot: Snapshot) {
-        *lock_or_recover(&self.result) = Some(snapshot);
-        unsafe {
-            dispatch_semaphore_signal(self.semaphore);
-        }
-    }
-
-    /// Waits for the callback up to `timeout_ns`; `None` means it timed out.
-    fn wait(&self, timeout_ns: i64) -> Option<Snapshot> {
-        let timeout = unsafe { dispatch_time(0, timeout_ns) };
-        let signalled = unsafe { dispatch_semaphore_wait(self.semaphore, timeout) };
-        if signalled != 0 {
-            return None;
-        }
-        lock_or_recover(&self.result).take()
     }
 }
 
-static QUERY_INBOX: OnceLock<Option<QueryInbox>> = OnceLock::new();
+static QUERY_INBOX: OnceLock<QueryInbox> = OnceLock::new();
 
-pub(crate) fn query_inbox() -> Option<&'static QueryInbox> {
-    QUERY_INBOX.get_or_init(QueryInbox::create).as_ref()
+pub(crate) fn query_inbox() -> &'static QueryInbox {
+    QUERY_INBOX.get_or_init(QueryInbox::create)
 }
 
 pub(super) fn media_remote() -> Option<&'static MediaRemote> {
@@ -177,34 +178,55 @@ unsafe fn load_key(framework: *mut c_void, name: &CStr) -> Option<Id> {
     (!key.is_null()).then_some(key)
 }
 
-unsafe extern "C" fn get_info_callback(_block: *const GetInfoBlock, info: *const c_void) {
-    let snapshot = match media_remote() {
-        Some(remote) if !info.is_null() => extract_snapshot(remote, info as Id),
-        _ => Snapshot::default(),
+unsafe fn deliver_reply(inbox: &QueryInbox, generation: u64, info: *const c_void) {
+    let snapshot = if info.is_null() {
+        Snapshot::default()
+    } else {
+        match media_remote() {
+            Some(remote) => extract_snapshot(remote, info as Id),
+            None => Snapshot::default(),
+        }
     };
+    inbox.deliver(generation, snapshot);
+}
 
-    if let Some(inbox) = query_inbox() {
-        inbox.deliver(snapshot);
-    }
+unsafe extern "C" fn query_callback(block: *const QueryBlock, info: *const c_void) {
+    let generation = (*block).generation;
+    deliver_reply(query_inbox(), generation, info);
 }
 
 /// Runs one synchronous query. Returns `None` when MediaRemote does not answer
 /// within the timeout, so callers can keep their previous snapshot rather than
-/// publishing an empty track.
+/// publishing an empty track. Replies to timed-out queries are discarded by
+/// generation, so they can never resolve or corrupt a later query.
 pub(crate) unsafe fn query_snapshot(inbox: &QueryInbox) -> Option<Snapshot> {
     let remote = media_remote()?;
 
-    inbox.begin();
-    let block = get_info_block() as *const GetInfoBlock as *const c_void;
+    let generation = inbox.begin();
+    let block = QueryBlock {
+        isa: &_NSConcreteStackBlock as *const c_void,
+        flags: 0,
+        reserved: 0,
+        invoke: query_callback,
+        descriptor: &QUERY_BLOCK_DESCRIPTOR,
+        generation,
+    };
+    let block_ptr = &block as *const QueryBlock as *const c_void;
     let queue = dispatch_get_global_queue(0, 0);
-    (remote.get_now_playing_info)(queue, block);
+    (remote.get_now_playing_info)(queue, block_ptr);
 
-    inbox.wait(QUERY_TIMEOUT_NS)
+    inbox.wait(QUERY_TIMEOUT)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{QueryInbox, Snapshot};
+    use super::{
+        deliver_reply, query_callback, QueryBlock, QueryInbox, Snapshot, QUERY_BLOCK_DESCRIPTOR,
+    };
+    use crate::ffi::_NSConcreteStackBlock;
+    use std::ptr;
+    use std::sync::mpsc;
+    use std::thread;
     use std::time::Duration;
 
     fn snapshot(title: &str) -> Snapshot {
@@ -214,54 +236,112 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_late_callback_does_not_desynchronize_the_next_query() {
-        let inbox = QueryInbox::create().expect("semaphore");
-        std::thread::scope(|scope| {
-            // Query 1 times out; its callback only arrives afterwards.
-            inbox.begin();
-            let late = scope.spawn(|| {
-                std::thread::sleep(Duration::from_millis(40));
-                inbox.deliver(snapshot("stale"));
-            });
-            assert!(inbox.wait(10_000_000).is_none());
-            late.join().unwrap();
+    fn block_for(generation: u64) -> QueryBlock {
+        QueryBlock {
+            isa: unsafe { &_NSConcreteStackBlock as *const _ },
+            flags: 0,
+            reserved: 0,
+            invoke: query_callback,
+            descriptor: &QUERY_BLOCK_DESCRIPTOR,
+            generation,
+        }
+    }
 
-            // Without draining the stale signal, query 2 would wake
-            // immediately and return `None`; its own callback must win.
-            inbox.begin();
-            let current = scope.spawn(|| {
-                std::thread::sleep(Duration::from_millis(20));
-                inbox.deliver(snapshot("current"));
+    #[test]
+    fn a_matching_reply_wakes_the_waiter() {
+        let inbox = QueryInbox::create();
+        let generation = inbox.begin();
+        let (started_tx, started_rx) = mpsc::channel();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                started_tx.send(()).unwrap();
+                inbox.deliver(generation, snapshot("current"));
             });
-            let result = inbox.wait(1_000_000_000).expect("current snapshot");
+            started_rx.recv().unwrap();
+            let result = inbox
+                .wait(Duration::from_secs(5))
+                .expect("current snapshot");
             assert_eq!(result.title, "current");
-            current.join().unwrap();
         });
     }
 
     #[test]
-    fn a_callback_that_lands_after_the_next_begin_still_returns_data() {
-        let inbox = QueryInbox::create().expect("semaphore");
-        std::thread::scope(|scope| {
-            inbox.begin();
-            let delayed = scope.spawn(|| {
-                std::thread::sleep(Duration::from_millis(30));
-                inbox.deliver(snapshot("delayed"));
-            });
-            std::thread::sleep(Duration::from_millis(5));
-            inbox.begin();
-            let result = inbox.wait(1_000_000_000).expect("delayed snapshot");
-            assert_eq!(result.title, "delayed");
-            delayed.join().unwrap();
-        });
+    fn replies_from_an_earlier_generation_are_dropped() {
+        let inbox = QueryInbox::create();
+        let first = inbox.begin();
+        let second = inbox.begin();
+        assert_ne!(first, second);
+
+        // A reply tagged with the superseded generation must not resolve the
+        // active query.
+        inbox.deliver(first, snapshot("stale"));
+        assert!(inbox.wait(Duration::from_millis(20)).is_none());
+
+        let third = inbox.begin();
+        inbox.deliver(third, snapshot("current"));
+        let result = inbox
+            .wait(Duration::from_secs(1))
+            .expect("current snapshot");
+        assert_eq!(result.title, "current");
     }
 
     #[test]
-    fn begin_clears_a_result_that_was_never_waited_for() {
-        let inbox = QueryInbox::create().expect("semaphore");
-        inbox.deliver(snapshot("orphan"));
+    fn a_reply_after_a_timeout_cannot_resolve_the_next_query() {
+        let inbox = QueryInbox::create();
+        let timed_out = inbox.begin();
+        assert!(inbox.wait(Duration::from_millis(20)).is_none());
+
         inbox.begin();
-        assert!(inbox.wait(10_000_000).is_none());
+        inbox.deliver(timed_out, snapshot("late"));
+        assert!(inbox.wait(Duration::from_millis(20)).is_none());
+
+        let third = inbox.begin();
+        inbox.deliver(third, snapshot("current"));
+        let result = inbox
+            .wait(Duration::from_secs(1))
+            .expect("current snapshot");
+        assert_eq!(result.title, "current");
+    }
+
+    #[test]
+    fn copied_blocks_keep_their_captured_generation() {
+        extern "C" {
+            fn _Block_copy(block: *const std::ffi::c_void) -> *mut std::ffi::c_void;
+            fn _Block_release(block: *const std::ffi::c_void);
+        }
+        let block = block_for(42);
+        unsafe {
+            let copied = _Block_copy(&block as *const QueryBlock as *const _);
+            assert!(!copied.is_null());
+            assert_ne!(copied as *const QueryBlock, &block as *const QueryBlock);
+            assert_eq!((*(copied as *const QueryBlock)).generation, 42);
+            _Block_release(copied);
+        }
+    }
+
+    #[test]
+    fn callback_delivers_only_the_active_generation() {
+        let inbox = super::query_inbox();
+        let stale = inbox.begin();
+        let current = inbox.begin();
+
+        let stale_block = block_for(stale);
+        let current_block = block_for(current);
+        unsafe {
+            query_callback(&stale_block, ptr::null());
+            query_callback(&current_block, ptr::null());
+        }
+        let result = inbox
+            .wait(Duration::from_secs(1))
+            .expect("current snapshot");
+        assert_eq!(result.title, "");
+
+        // Direct helper check for the local inbox delivery path.
+        let local = QueryInbox::create();
+        let generation = local.begin();
+        unsafe {
+            deliver_reply(&local, generation, ptr::null());
+        }
+        assert!(local.wait(Duration::from_secs(1)).is_some());
     }
 }

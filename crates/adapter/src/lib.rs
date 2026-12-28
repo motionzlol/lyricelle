@@ -51,9 +51,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// Called from Perl as an XSUB with no arguments; stdout must be writable.
 #[no_mangle]
 pub unsafe extern "C" fn lyricelle_adapter_get() {
-    let Some(inbox) = query_inbox() else {
-        return;
-    };
+    let inbox = query_inbox();
     if media_remote().is_none() {
         eprintln!("lyricelle adapter: MediaRemote is unavailable");
         return;
@@ -73,9 +71,7 @@ pub unsafe extern "C" fn lyricelle_adapter_get() {
 /// Called from Perl as an XSUB with no arguments.
 #[no_mangle]
 pub unsafe extern "C" fn lyricelle_adapter_stream() {
-    let Some(inbox) = query_inbox() else {
-        return;
-    };
+    let inbox = query_inbox();
     if media_remote().is_none() {
         eprintln!("lyricelle adapter: MediaRemote is unavailable");
         return;

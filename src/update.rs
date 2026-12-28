@@ -6,6 +6,7 @@
 //! bar item can also trigger a check on demand. `--check-update` runs the same
 //! check synchronously and prints the result. Network failures are non-fatal.
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::fs;
 use std::path::PathBuf;
@@ -97,15 +98,21 @@ pub(crate) enum Notice {
     Failed(String),
 }
 
-static NOTICE: Mutex<Option<Notice>> = Mutex::new(None);
+const MAX_QUEUED_NOTICES: usize = 4;
 
-/// Takes the most recent notice the UI has not shown yet.
+static NOTICES: Mutex<VecDeque<Notice>> = Mutex::new(VecDeque::new());
+
+/// Takes the oldest notice the UI has not shown yet.
 pub(crate) fn take_notice() -> Option<Notice> {
-    lock_or_recover(&NOTICE).take()
+    lock_or_recover(&NOTICES).pop_front()
 }
 
 fn set_notice(notice: Notice) {
-    *lock_or_recover(&NOTICE) = Some(notice);
+    let mut notices = lock_or_recover(&NOTICES);
+    if notices.len() >= MAX_QUEUED_NOTICES {
+        notices.pop_front();
+    }
+    notices.push_back(notice);
 }
 
 fn user_agent() -> String {

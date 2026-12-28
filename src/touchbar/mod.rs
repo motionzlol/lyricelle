@@ -149,6 +149,8 @@ static TIME: Mutex<TimeDisplay> = Mutex::new(TimeDisplay {
 static PRESENTED: AtomicBool = AtomicBool::new(false);
 /// True while a non-empty track is on screen.
 static HAS_TRACK: AtomicBool = AtomicBool::new(false);
+/// True once the Control Strip item has been registered at least once.
+static TRAY_REGISTERED: AtomicBool = AtomicBool::new(false);
 
 fn state() -> Option<State> {
     *lock_or_recover(&STATE)
@@ -332,14 +334,25 @@ fn clear_playback_time() {
     refresh_playback_time();
 }
 
+/// Registers the Control Strip item on first presentation, and re-registers it
+/// (remove + add) on later presentations so a Touch Bar service restart cannot
+/// leave the bar with no route back. If the private remove method is missing,
+/// re-registration is skipped rather than risking duplicate items.
+fn ensure_tray_item(s: &State) {
+    if TRAY_REGISTERED.load(Ordering::Relaxed) {
+        s.api.reregister_tray_item(s.strip_item);
+    } else {
+        TRAY_REGISTERED.store(true, Ordering::Relaxed);
+        s.api.add_tray_item(s.strip_item);
+    }
+}
+
 /// Shows the bar (first launch, strip button, app reopen, or `SIGUSR1`).
 pub(crate) fn present() {
     PRESENTED.store(true, Ordering::Relaxed);
     if let Some(s) = state() {
         s.api.set_close_box_visible(false);
-        // Re-register the Control Strip item in case the Touch Bar service
-        // restarted and dropped it, then re-assert the bar itself.
-        s.api.add_tray_item(s.strip_item);
+        ensure_tray_item(&s);
         s.api.present(s.bar, s.strip_identifier);
         s.api.set_strip_presence(s.strip_identifier, true);
     }

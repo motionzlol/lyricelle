@@ -97,6 +97,23 @@ fn is_storable_on_disk(status: &LyricsStatus) -> bool {
     matches!(status, LyricsStatus::Ready(_) | LyricsStatus::Instrumental)
 }
 
+/// How useful a cached result is: word-synced lyrics beat line-synced lyrics,
+/// which beat an instrumental flag, which beats a definitive miss.
+fn quality_rank(status: &LyricsStatus) -> u8 {
+    match status {
+        LyricsStatus::Ready(lyrics) if lyrics.word_synced => 3,
+        LyricsStatus::Ready(_) => 2,
+        LyricsStatus::Instrumental => 1,
+        _ => 0,
+    }
+}
+
+fn cached_rank(cache: &BTreeMap<String, CachedEntry>, key: &str) -> u8 {
+    cache
+        .get(key)
+        .map_or(0, |entry| quality_rank(&entry.status))
+}
+
 fn needs_line_upgrade(entry: &CachedEntry, now: SystemTime) -> bool {
     matches!(&entry.status, LyricsStatus::Ready(lyrics) if !lyrics.word_synced)
         && now
@@ -105,6 +122,21 @@ fn needs_line_upgrade(entry: &CachedEntry, now: SystemTime) -> bool {
 }
 
 impl Service {
+    fn clear_track(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.current_key = None;
+        self.pending = None;
+        self.retry = None;
+    }
+
+    fn begin_request(&mut self, key: &str) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.current_key = Some(key.to_owned());
+        self.pending = None;
+        self.retry = None;
+        self.generation
+    }
+
     /// Applies a normal lookup result and returns the entry that should be
     /// written to the disk cache, if any.
     #[allow(clippy::too_many_arguments)]
@@ -120,9 +152,17 @@ impl Service {
         duration: f64,
     ) -> Option<CachedEntry> {
         let is_current = self.generation == generation && self.current_key.as_deref() == Some(key);
+        let key_is_current = self.current_key.as_deref() == Some(key);
+        let incoming_rank = quality_rank(&result.status);
+        let existing_rank = cached_rank(&self.cache, key);
         if is_current {
             match result.status {
                 LyricsStatus::Failed => {
+                    // A superseded worker may already have supplied usable
+                    // lyrics for this key; do not replace them with an error.
+                    if existing_rank > 0 {
+                        return None;
+                    }
                     let attempts = attempt.saturating_add(1);
                     self.pending = Some(LyricsStatus::Failed);
                     self.retry = Some(Retry {
@@ -135,6 +175,11 @@ impl Service {
                     return None;
                 }
                 status if is_cacheable(&status) => {
+                    // Keep better lyrics if a superseded worker already cached
+                    // them (for example word-synced over line-synced).
+                    if existing_rank > incoming_rank {
+                        return None;
+                    }
                     let entry = CachedEntry {
                         status,
                         fetched_at,
@@ -151,20 +196,22 @@ impl Service {
 
         // A superseded worker may still supply useful positive lyrics, but it
         // must never cache a negative outcome for a track the user skipped.
-        if matches!(
-            &result.status,
-            LyricsStatus::Ready(_) | LyricsStatus::Instrumental
-        ) && !self.cache.contains_key(key)
-        {
-            let entry = CachedEntry {
-                status: result.status,
-                fetched_at,
-                source: result.source.map(str::to_owned),
-            };
-            insert_cache(&mut self.cache, key.to_owned(), entry.clone());
-            return Some(entry);
+        // Only replace entries of lower quality, and publish if the user has
+        // meanwhile returned to this key (A → B → A).
+        if incoming_rank == 0 || incoming_rank <= existing_rank {
+            return None;
         }
-        None
+        let entry = CachedEntry {
+            status: result.status,
+            fetched_at,
+            source: result.source.map(str::to_owned),
+        };
+        insert_cache(&mut self.cache, key.to_owned(), entry.clone());
+        if key_is_current {
+            self.pending = Some(entry.status.clone());
+            self.retry = None;
+        }
+        Some(entry)
     }
 
     /// Applies a background refresh of a cached line-synced entry. Only a
@@ -224,11 +271,7 @@ impl Service {
 /// for provider matching.
 pub(crate) fn request(track: &Track, duration: f64) -> Lookup {
     if track.title.trim().is_empty() {
-        let mut service = lock_or_recover(&SERVICE);
-        service.generation = service.generation.wrapping_add(1);
-        service.current_key = None;
-        service.pending = None;
-        service.retry = None;
+        lock_or_recover(&SERVICE).clear_track();
         return Lookup::Ready(LyricsStatus::Idle);
     }
 
@@ -260,11 +303,7 @@ pub(crate) fn request(track: &Track, duration: f64) -> Lookup {
         if service.current_key.as_deref() == Some(key.as_str()) {
             return Lookup::Unchanged;
         }
-        service.generation = service.generation.wrapping_add(1);
-        let generation = service.generation;
-        service.current_key = Some(key.clone());
-        service.pending = None;
-        service.retry = None;
+        let generation = service.begin_request(&key);
         if let Some(entry) = service.cache.get(&key).cloned() {
             let revalidate = needs_line_upgrade(&entry, SystemTime::now());
             Next::Cached {
@@ -698,7 +737,7 @@ mod tests {
     }
 
     #[test]
-    fn retry_is_cleared_when_the_track_changes() {
+    fn beginning_a_new_request_clears_retry_state() {
         let mut service = current_service("track");
         service.retry = Some(Retry {
             key: "track".into(),
@@ -707,9 +746,136 @@ mod tests {
             attempts: 1,
             next_at: Instant::now(),
         });
-        service.current_key = Some("other".into());
+        let old_generation = service.generation;
+        let new_generation = service.begin_request("other");
+        assert_eq!(new_generation, old_generation.wrapping_add(1));
+        assert!(service.retry.is_none());
+        assert!(service.pending.is_none());
+        assert_eq!(service.current_key.as_deref(), Some("other"));
         assert!(service
             .take_due_retry(Instant::now() + Duration::from_secs(10))
             .is_none());
+    }
+
+    #[test]
+    fn stale_positive_results_upgrade_the_cache_and_surface_when_current() {
+        let mut service = Service::default();
+        let old_generation = service.begin_request("track");
+        service.begin_request("other");
+        service.begin_request("track");
+        service.cache.insert(
+            "track".into(),
+            CachedEntry {
+                status: LyricsStatus::Unavailable,
+                fetched_at: fetched_at(),
+                source: None,
+            },
+        );
+
+        let ready = LyricsStatus::Ready(lyrics(true));
+        let stored = service
+            .complete_fetch(
+                "track",
+                old_generation,
+                0,
+                result(ready.clone(), Some("LRCLIB")),
+                fetched_at(),
+                Instant::now(),
+                &track(),
+                200.0,
+            )
+            .expect("better late result should be kept");
+        assert_eq!(stored.status, ready);
+        assert_eq!(
+            service.cache.get("track").map(|entry| &entry.status),
+            Some(&ready)
+        );
+        assert_eq!(service.pending, Some(ready));
+    }
+
+    #[test]
+    fn stale_results_never_downgrade_better_cached_lyrics() {
+        let mut service = Service::default();
+        let old_generation = service.begin_request("track");
+        service.begin_request("other");
+        let current_generation = service.begin_request("track");
+        assert_ne!(old_generation, current_generation);
+
+        let word = LyricsStatus::Ready(lyrics(true));
+        service.cache.insert(
+            "track".into(),
+            CachedEntry {
+                status: word.clone(),
+                fetched_at: fetched_at(),
+                source: Some("lrc.red".into()),
+            },
+        );
+        let line = LyricsStatus::Ready(lyrics(false));
+        let stored = service.complete_fetch(
+            "track",
+            old_generation,
+            0,
+            result(line, Some("LRCLIB")),
+            fetched_at(),
+            Instant::now(),
+            &track(),
+            200.0,
+        );
+        assert!(stored.is_none());
+        assert_eq!(
+            service.cache.get("track").map(|entry| &entry.status),
+            Some(&word)
+        );
+        assert!(service.pending.is_none());
+
+        // A current-generation line-synced reply must not overwrite the better
+        // word-synced lyrics a superseded worker already cached either.
+        let stored = service.complete_fetch(
+            "track",
+            current_generation,
+            0,
+            result(LyricsStatus::Ready(lyrics(false)), Some("LRCLIB")),
+            fetched_at(),
+            Instant::now(),
+            &track(),
+            200.0,
+        );
+        assert!(stored.is_none());
+        assert_eq!(
+            service.cache.get("track").map(|entry| &entry.status),
+            Some(&word)
+        );
+        assert!(service.pending.is_none());
+    }
+
+    #[test]
+    fn a_current_failure_does_not_hide_cached_lyrics() {
+        let mut service = current_service("track");
+        let word = LyricsStatus::Ready(lyrics(true));
+        service.cache.insert(
+            "track".into(),
+            CachedEntry {
+                status: word.clone(),
+                fetched_at: fetched_at(),
+                source: Some("lrc.red".into()),
+            },
+        );
+        let stored = service.complete_fetch(
+            "track",
+            7,
+            0,
+            result(LyricsStatus::Failed, None),
+            fetched_at(),
+            Instant::now(),
+            &track(),
+            200.0,
+        );
+        assert!(stored.is_none());
+        assert!(service.pending.is_none());
+        assert!(service.retry.is_none());
+        assert_eq!(
+            service.cache.get("track").map(|entry| &entry.status),
+            Some(&word)
+        );
     }
 }

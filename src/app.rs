@@ -25,16 +25,6 @@ const GESTURE_STATE_ENDED: i64 = 3;
 /// Minimum horizontal travel before a pan counts as a swipe.
 const SWIPE_THRESHOLD: f64 = 20.0;
 
-/// NSVariableStatusItemLength.
-const STATUS_ITEM_LENGTH: f64 = -1.0;
-/// NSAlertFirstButtonReturn.
-const ALERT_FIRST_BUTTON: i64 = 1000;
-const STATUS_BUTTON_TITLE: &str = "♪";
-const STATUS_BUTTON_TOOLTIP: &str = "Lyricelle";
-const MENU_SHOW: &str = "Show Lyricelle";
-const MENU_CHECK_UPDATES: &str = "Check for Updates…";
-const MENU_QUIT: &str = "Quit Lyricelle";
-
 /// Objective-C method encoding for
 /// `- (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)flag`.
 #[cfg(target_arch = "aarch64")]
@@ -133,9 +123,7 @@ unsafe extern "C" fn on_main_loop_tick(_this: Id, _cmd: objc::Sel, _timer: Id) {
     lyrics::maybe_retry();
     touchbar::refresh_playback_time();
     set_lyric_timer_running(touchbar::needs_lyric_animation());
-    if let Some(notice) = crate::update::take_notice() {
-        show_update_notice(notice);
-    }
+    crate::menubar::show_pending_notice();
 }
 
 /// Main-thread timer for the lyric sweep, dots, marquee, and transitions.
@@ -222,146 +210,6 @@ unsafe extern "C" fn application_should_handle_reopen(
     c_bool(true)
 }
 
-/// Adds a menu bar status item with Show, Check for Updates, and Quit items.
-unsafe fn install_status_item() {
-    let bar = msg!(Id, (), class(c"NSStatusBar"), c"systemStatusBar");
-    if bar.is_null() {
-        return;
-    }
-    let item = msg!(Id, (f64), bar, c"statusItemWithLength:", STATUS_ITEM_LENGTH);
-    if item.is_null() {
-        return;
-    }
-    // `statusItemWithLength:` returns an autoreleased object. Keep it alive for
-    // the life of the process; the system removes it when the app exits.
-    let _retained: Id = msg!(Id, (), item, c"retain");
-
-    let button: Id = msg!(Id, (), item, c"button");
-    if !button.is_null() {
-        let title = objc::nsstring(STATUS_BUTTON_TITLE);
-        msg!((), (Id), button, c"setTitle:", title);
-        msg!((), (), title, c"release");
-        let tooltip = objc::nsstring(STATUS_BUTTON_TOOLTIP);
-        msg!((), (Id), button, c"setToolTip:", tooltip);
-        msg!((), (), tooltip, c"release");
-    }
-
-    let menu = msg!(Id, (), msg!(Id, (), class(c"NSMenu"), c"alloc"), c"init");
-    if menu.is_null() {
-        return;
-    }
-    let target = delegate();
-    add_menu_item(menu, MENU_SHOW, sel(c"showBar:"), target);
-    add_menu_item(menu, MENU_CHECK_UPDATES, sel(c"checkForUpdates:"), target);
-    let separator = msg!(Id, (), class(c"NSMenuItem"), c"separatorItem");
-    msg!((), (Id), menu, c"addItem:", separator);
-    add_menu_item(menu, MENU_QUIT, sel(c"quitApp:"), target);
-    msg!((), (Id), item, c"setMenu:", menu);
-    msg!((), (), menu, c"release");
-}
-
-unsafe fn add_menu_item(menu: Id, title: &str, action: objc::Sel, target: Id) {
-    let title_string = objc::nsstring(title);
-    let empty = objc::nsstring("");
-    let item = msg!(
-        Id,
-        (Id, objc::Sel, Id),
-        msg!(Id, (), class(c"NSMenuItem"), c"alloc"),
-        c"initWithTitle:action:keyEquivalent:",
-        title_string,
-        action,
-        empty
-    );
-    msg!((), (), title_string, c"release");
-    msg!((), (), empty, c"release");
-    if item.is_null() {
-        return;
-    }
-    msg!((), (Id), item, c"setTarget:", target);
-    msg!((), (Id), menu, c"addItem:", item);
-    msg!((), (), item, c"release");
-}
-
-/// Presents an update-check outcome from the main thread. Update-available
-/// notices offer an Open Release Page button; other outcomes just have OK.
-unsafe fn show_update_notice(notice: crate::update::Notice) {
-    let current = crate::update::current_version();
-    let (title, body, url) = match notice {
-        crate::update::Notice::UpdateAvailable(info) => (
-            format!("Lyricelle {} is available", info.version),
-            format!(
-                "You have Lyricelle {current}. Open the release page, download the build for your Mac, then quit and replace the app in Applications."
-            ),
-            Some(info.url),
-        ),
-        crate::update::Notice::UpToDate => (
-            "Lyricelle is up to date".to_owned(),
-            format!("You have the latest version ({current})."),
-            None,
-        ),
-        crate::update::Notice::Failed(error) => (
-            "Update check failed".to_owned(),
-            format!("Could not check for updates: {error}"),
-            None,
-        ),
-    };
-
-    let alert = msg!(Id, (), msg!(Id, (), class(c"NSAlert"), c"alloc"), c"init");
-    if alert.is_null() {
-        return;
-    }
-    set_alert_text(alert, c"setMessageText:", &title);
-    set_alert_text(alert, c"setInformativeText:", &body);
-    let has_url = url.is_some();
-    add_alert_button(alert, if has_url { "Open Release Page" } else { "OK" });
-    if has_url {
-        add_alert_button(alert, "Later");
-    }
-
-    let app = msg!(Id, (), class(c"NSApplication"), c"sharedApplication");
-    if !app.is_null() {
-        msg!(
-            (),
-            (objc::Bool),
-            app,
-            c"activateIgnoringOtherApps:",
-            c_bool(true)
-        );
-    }
-    let response: i64 = msg!(i64, (), alert, c"runModal");
-    msg!((), (), alert, c"release");
-    if let Some(url) = url {
-        if response == ALERT_FIRST_BUTTON {
-            open_url(&url);
-        }
-    }
-}
-
-unsafe fn set_alert_text(alert: Id, selector: &CStr, text: &str) {
-    let string = objc::nsstring(text);
-    msg!((), (Id), alert, selector, string);
-    msg!((), (), string, c"release");
-}
-
-unsafe fn add_alert_button(alert: Id, title: &str) {
-    let string = objc::nsstring(title);
-    let _button: Id = msg!(Id, (Id), alert, c"addButtonWithTitle:", string);
-    msg!((), (), string, c"release");
-}
-
-unsafe fn open_url(url: &str) {
-    let text = objc::nsstring(url);
-    let ns_url = msg!(Id, (Id), class(c"NSURL"), c"URLWithString:", text);
-    msg!((), (), text, c"release");
-    if ns_url.is_null() {
-        return;
-    }
-    let workspace = msg!(Id, (), class(c"NSWorkspace"), c"sharedWorkspace");
-    if !workspace.is_null() {
-        msg!(objc::Bool, (Id), workspace, c"openURL:", ns_url);
-    }
-}
-
 /// Maps a horizontal pan to a media command in the finger's direction.
 pub(crate) fn swipe_command(translation_x: f64) -> Option<MediaCommand> {
     if translation_x >= SWIPE_THRESHOLD {
@@ -416,7 +264,7 @@ unsafe extern "C" fn did_finish_launching(_this: Id, _cmd: objc::Sel, _notificat
         return;
     }
 
-    install_status_item();
+    crate::menubar::install_status_item(delegate());
 
     // Common modes keep the clock running while a gesture is tracked or an
     // alert is open.

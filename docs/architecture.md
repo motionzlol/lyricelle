@@ -13,7 +13,7 @@ Dependencies point downward only:
 ```text
 main.rs
   ├── config.rs             pure CLI parsing and usage text
-  ├── app.rs                AppKit lifecycle, delegate callbacks, menu bar status item, update alerts, main timer, on-demand 60 fps lyric timer
+  ├── app.rs                AppKit lifecycle, delegate callbacks and actions, main timer, on-demand 60 fps lyric timer
   │     ├── signals.rs      POSIX signal flags (no AppKit knowledge)
   │     ├── sync.rs         mutex locking that tolerates poisoned locks
   │     ├── now_playing/
@@ -48,6 +48,7 @@ main.rs
   │                 ├── views.rs    lyric/dot AppKit view creation and helpers
   │                 └── render.rs   slot rendering, clip/marquee math, dot brightness
   │                 └── objc.rs     raw runtime, AppKit, strings, geometry
+  ├── menubar.rs            menu bar status item and update alert UI (outside the Touch Bar)
   └── (lyrics uses only std + the system curl binary; no third-party crates)
 
 crates/adapter/            separate cdylib loaded by /usr/bin/perl
@@ -111,13 +112,17 @@ crates/adapter/            separate cdylib loaded by /usr/bin/perl
   stdin.
 - **`app.rs`** owns the `NSApplication` lifecycle and the generated Objective-C
   delegate class (`LyricelleAppDelegate`). The delegate receives the AppKit
-  callbacks, the Touch Bar button actions (`showBar:`, `closeBar:`), the
-  gesture actions (`mediaPan:`, `mediaTap:`), the 0.1 s main tick
-  (`onMainLoopTick:`), and the on-demand 60 fps lyric animation tick
-  (`onLyricTick:`, added to the main run loop's common modes while running so
-  tracking cannot pause it).
-  `swipe_command` maps a horizontal translation to a media command and is
-  unit-tested.
+  callbacks, the Touch Bar button actions (`showBar:`, `closeBar:`), the menu
+  actions (`quitApp:`, `checkForUpdates:`), the gesture actions (`mediaPan:`,
+  `mediaTap:`), the 0.1 s main tick (`onMainLoopTick:`), and the on-demand
+  60 fps lyric animation tick (`onLyricTick:`, added to the main run loop's
+  common modes while running so tracking cannot pause it). `swipe_command`
+  maps a horizontal translation to a media command and is unit-tested.
+- **`menubar.rs`** builds the app-level AppKit chrome outside the Touch Bar:
+  the `♪` `NSStatusItem` + `NSMenu` and the `NSAlert` used for update notices.
+  It exports `install_status_item(target)` and `show_pending_notice()`; the
+  delegate actions stay in `app.rs`. Alerts are guarded so a nested main-loop
+  tick cannot re-enter `runModal`, and notices queue in `update.rs`.
 - **`signals.rs`** is tiny on purpose: the C signal handler only sets atomics.
   AppKit work always happens later on the main thread.
 - **`config.rs`** is pure Rust and unit-tested; no Cocoa is initialized in tests.
@@ -139,16 +144,18 @@ The loader loads the dylib with `DynaLoader::dl_load_file`, installs the exporte
    entitlement applies) and resolves `MRMediaRemoteGetNowPlayingInfo`,
    `MRMediaRemoteSendCommand`, the title/artist/album/artwork keys, and the
    elapsed/duration/playback-rate/timestamp keys.
-2. Calls `MRMediaRemoteGetNowPlayingInfo` with a global Objective-C block whose
-   callback copies the strings and artwork bytes into a plain Rust `Snapshot`
-   and delivers it to a process-wide `QueryInbox` (semaphore plus slot). Before
-   each query the inbox drains any stale signal left by a callback that arrived
-   after an earlier timeout, then waits up to 2 s. On timeout the stream loop
-   keeps its previous snapshot and retries on the next 500 ms poll instead of
-   emitting an empty track. The elapsed value is advanced to the current time
-   using the reported playback rate and `kMRMediaRemoteNowPlayingInfoTimestamp`
-   (MediaRemote otherwise keeps returning the track-start position for the
-   whole song).
+2. Calls `MRMediaRemoteGetNowPlayingInfo` with a stack block that captures its
+   query generation (`QueryInbox::begin`). The MediaRemote API copies the block;
+   each callback copies the strings and artwork bytes into a plain Rust
+   `Snapshot` and delivers it to the process-wide `QueryInbox`, a mutex +
+   condition-variable mailbox. `deliver` accepts only the active generation, so
+   a slow callback from a query that already timed out is discarded rather than
+   resolved against a later query, and waits up to 2 s. On timeout the stream
+   loop keeps its previous snapshot and retries on the next 500 ms poll instead
+   of emitting an empty track. The elapsed value is advanced to the current
+   time using the reported playback rate and
+   `kMRMediaRemoteNowPlayingInfoTimestamp` (MediaRemote otherwise keeps
+   returning the track-start position for the whole song).
 3. Compares metadata (title/artist/album/artwork) and timing separately. It
    writes a metadata frame only when the track changes; it writes a timing
    frame only when the playback rate changes, the duration changes, or the
@@ -187,9 +194,10 @@ bundle, at `liblyricelle_adapter.dylib` next to a development binary, or at
 2. `app::run` installs signal handlers, creates an accessory `NSApplication`,
    and registers a runtime-built Objective-C delegate class.
 3. `applicationDidFinishLaunching:` asks `touchbar` to install the UI (the
-   initial state is the idle placeholder), creates the menu bar status item
-   (`♪` with Show Lyricelle, Check for Updates…, Quit Lyricelle), schedules a
-   0.1 s repeating main timer in common run-loop modes, presents the bar, and
+   initial state is the idle placeholder), calls `menubar::install_status_item`
+   to create the menu bar status item (`♪` with Show Lyricelle, Check for
+   Updates…, Quit Lyricelle), schedules a 0.1 s repeating main timer in common
+   run-loop modes, presents the bar, and
    starts the now-playing helper. A helper start failure is logged and
    non-fatal. The 60 fps lyric timer is created lazily by
    `set_lyric_timer_running` only while `touchbar::needs_lyric_animation()`
@@ -212,19 +220,20 @@ bundle, at `liblyricelle_adapter.dylib` next to a development binary, or at
    `touchbar::dismiss()` calls `dismissSystemModalTouchBar:`, clears Control
    Strip presence, removes the tray item, and resets the lyric views;
    `lyrics::stop()` invalidates pending lookups and retry state; and
-   `now_playing::stop()` kills the helper. The status item is removed as well.
-   These are idempotent and are called again after the event loop returns as a
-   safety net.
+   `now_playing::stop()` kills the helper. The status item is retained for the
+   life of the process and disappears when the app exits. These are idempotent
+   and are called again after the event loop returns as a safety net.
 
 On each 0.1 s tick, `onMainLoopTick:` handles signals, takes any pending timing
 and track updates, pushes them into `touchbar::set_playback_timing` /
 `touchbar::set_now_playing`, starts or reuses a lyric lookup for a new track,
 takes a finished lyric result if any, calls `lyrics::maybe_retry()` to retry a
 transient failure once its backoff has elapsed, calls
-`touchbar::refresh_playback_time`, starts or stops the 60 fps lyric timer, takes
-any pending update-check notice and shows it as an NSAlert, and otherwise lets
-the run loop idle. `onLyricTick:` calls `touchbar::refresh_lyrics` while the
-timer is running. All AppKit work stays on the main thread.
+`touchbar::refresh_playback_time`, starts or stops the 60 fps lyric timer,
+calls `menubar::show_pending_notice()` to show a queued update-check notice as
+an NSAlert (unless one is already open), and otherwise lets the run loop idle.
+`onLyricTick:` calls `touchbar::refresh_lyrics` while the timer is running. All
+AppKit work stays on the main thread.
 
 ## Keeping the Touch Bar awake
 
@@ -429,7 +438,7 @@ accordingly. The time label frame is 88 pt wide (right-aligned, ending 10 pt
 left of the close button), so the lyric area usually spans roughly 550–660 pt.
 A line that fits that region with 12 pt margin is centered; a wider line stays
 left-aligned at first, then scrolls horizontally so the sweep head stays
-around 62% across, with 8 pt of end padding. `Loading`, `Instrumental`, and
+around 62% across, with 8 pt of end padding. `Loading`, `Instrumental`,
 `Unavailable`, and `Failed` are shown as a 14 pt centered status label
 (`Finding lyrics…`, `Instrumental`, `No synced lyrics`, `Could not load
 lyrics`); `Idle` hides the lyric area.
@@ -437,14 +446,18 @@ lyrics`); `Idle` hides the lyric area.
 **Caching, retries, and revalidation.** The service caches definitive statuses
 (`Ready`, `Instrumental`, `Unavailable`) per track key (lowercased
 title/artist/album + rounded duration) for the session (max 64 entries).
-Transient `Failed` results are never cached; superseded workers may keep only
-positive results, so a skipped track cannot poison the cache with a negative
-answer. A `Failed` lookup for the current track publishes `Could not load
-lyrics` and schedules an automatic retry while the track remains current, with
-exponential backoff (5 s, 10 s, 20 s, 40 s, capped at 60 s). Each request
-advances a generation; a worker only publishes its result if both generation
-and track key still match. Requesting an empty track cancels pending work and
-returns `Idle`; `stop()` clears state at quit.
+Transient `Failed` results are never cached. Results are ranked word-synced
+lyrics > line-synced lyrics > instrumental > definitive miss; a worker result
+never downgrades a better cached entry, and a current failure does not replace
+cached lyrics. Superseded workers may keep only positive results that improve
+on what is cached (never a negative outcome, so a skipped track cannot poison
+the cache), and publish them if the user has meanwhile returned to that key.
+A `Failed` lookup for the current track publishes `Could not load lyrics` and
+schedules an automatic retry while the track remains current, with exponential
+backoff (5 s, 10 s, 20 s, 40 s, capped at 60 s). Each request advances a
+generation; a worker is current only when both generation and track key match.
+Requesting an empty track cancels pending work and returns `Idle`; `stop()`
+clears state at quit.
 
 `lyrics/cache.rs` writes `Ready` and `Instrumental` entries to
 `~/Library/Caches/lyricelle/lyrics/` in a versioned binary format (`LYRCACHE2`)
@@ -522,8 +535,11 @@ fixed small margin | main item | fixed small margin
   `escapeKeyReplacementItemIdentifier`, so the system Escape slot adds no visual
   width.
 - `com.lyricelle.touchbar.strip` — an `NSButton` titled `♪`, registered with
-  `addSystemTrayItem:` inside `present()` (so every presentation re-registers it
-  after a Touch Bar service restart) and with
+  `addSystemTrayItem:` inside `present()`. The first present adds it; later
+  presents remove and re-add it when `removeSystemTrayItem:` is available, so a
+  Touch Bar service restart cannot leave the badge missing without risking
+  duplicates (if the private remove method is absent, re-registration is
+  skipped). It is also registered with
   `DFRElementSetControlStripPresenceForIdentifier`. Its action is `showBar:`. A
   one-glyph title avoids the Control Strip truncating the app name.
 
@@ -543,8 +559,8 @@ spans 924–996 pt.
 
 ## Menu bar item
 
-`app.rs` installs an `NSStatusItem` (`♪`, `NSVariableStatusItemLength`, tooltip
-"Lyricelle") with an `NSMenu` containing:
+`menubar.rs` installs an `NSStatusItem` (`♪`, `NSVariableStatusItemLength`,
+tooltip "Lyricelle") with an `NSMenu` containing:
 
 - **Show Lyricelle** → `showBar:` → `touchbar::present()`
 - **Check for Updates…** → `checkForUpdates:` → `update::spawn_manual_check()`
@@ -552,8 +568,11 @@ spans 924–996 pt.
 
 The menu items target the app delegate. The status item is created after the
 Touch Bar installs and retained for the life of the process (the system removes
-it when the app exits). It is the discoverable way to quit an `LSUIElement` app
-(and the only route to a manual update check outside the terminal).
+it when the app exits). `menubar::show_pending_notice` skips while an alert is
+open so nested main-loop ticks cannot stack modal alerts; notices stay queued in
+`update.rs` until the open alert returns. The status item is the discoverable
+way to quit an `LSUIElement` app (and the only route to a manual update check
+outside the terminal).
 
 ## Signals
 
@@ -605,9 +624,11 @@ already made it an accessory) but keeps a bare binary usable for development.
 
 - **Timing logic stays pure.** `lyrics/model.rs` and `lyrics/parse/` contain
   no AppKit code and are unit-tested; keep new lyric math there.
-- **AppKit stays behind `touchbar`.** `app.rs` owns lifecycle, timers, gesture
-  actions, the menu bar status item, update alerts, and the pump; new Touch Bar
-  rendering belongs in `touchbar/lyrics/`.
+- **AppKit is split by ownership.** `touchbar/` owns everything that draws on
+  or controls the Touch Bar; `menubar.rs` owns app-level chrome outside it
+  (status item, menu, update alerts); `app.rs` stays lifecycle, timers,
+  delegate actions, and the pump. New Touch Bar rendering belongs in
+  `touchbar/lyrics/`.
 - **Gate sleep prevention and 60 fps work.** Sleep prevention is decided by
   `touchbar::should_keep_awake` (presented + track + playing). New animated
   lyric states must be reported by `touchbar::needs_lyric_animation` so the
@@ -640,11 +661,13 @@ version queues an `UpdateAvailable` notice; automatic checks are skipped when
 Network, HTTP, or JSON failures are logged and ignored so the app keeps working
 offline.
 
-Notices are taken on the main-loop tick and shown as an `NSAlert`. An
-`UpdateAvailable` alert shows the new and current versions, with **Open Release
-Page** (opens the validated release URL through `NSWorkspace`) and **Later**
-buttons; `UpToDate` and `Failed` alerts (from a manual check) have a single OK
-button. **Check for Updates…** in the menu bar item calls
+Notices are queued in `update.rs` (bounded to four) and drained one at a time on
+the main-loop tick by `menubar::show_pending_notice`, which shows each as an
+`NSAlert`; while an alert is open, further notices stay queued for later ticks.
+An `UpdateAvailable` alert shows the new and current versions, with **Open
+Release Page** (opens the validated release URL through `NSWorkspace`) and
+**Later** buttons; `UpToDate` and `Failed` alerts (from a manual check) have a
+single OK button. **Check for Updates…** in the menu bar item calls
 `spawn_manual_check`, which bypasses the throttle and opt-out and always queues
 a notice. `--check-update` bypasses everything, runs the check synchronously,
 prints the result, and exits.
