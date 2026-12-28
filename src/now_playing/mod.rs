@@ -7,17 +7,31 @@
 
 mod frames;
 
+use std::ffi::c_int;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Mutex;
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::config::APP_NAME;
 use crate::sync::lock_or_recover;
 
 use frames::{read_message, Incoming};
+
+// `CLOCK_UPTIME_RAW` from `<time.h>`: the monotonic clock shared with the
+// adapter and Rust's `Instant` on macOS.
+const CLOCK_UPTIME_RAW: c_int = 8;
+
+extern "C" {
+    fn clock_gettime_nsec_np(clock_id: c_int) -> u64;
+}
+
+fn monotonic_ns() -> u64 {
+    // SAFETY: CLOCK_UPTIME_RAW is a valid clock identifier on macOS.
+    unsafe { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) }
+}
 
 const PERL_LOADER: &str = r#"my $lib = shift @ARGV; my $h = DynaLoader::dl_load_file($lib, 0) or die "lyricelle: cannot load adapter $lib\n"; my $s = DynaLoader::dl_find_symbol($h, "lyricelle_adapter_stream") or die "lyricelle: adapter is missing lyricelle_adapter_stream\n"; DynaLoader::dl_install_xsub("main::lyricelle_adapter_stream", $s); lyricelle_adapter_stream();"#;
 
@@ -51,11 +65,14 @@ pub(crate) struct PlaybackTiming {
     pub(crate) rate: f64,
 }
 
-/// A timing frame plus the instant the reader thread received it.
+/// A timing frame and the transport delay between capture and receipt.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TimingSample {
     pub(crate) timing: PlaybackTiming,
+    /// Instant the reader thread received the frame.
     pub(crate) observed_at: Instant,
+    /// Monotonic time the frame spent in transit from the adapter.
+    pub(crate) transit: Duration,
 }
 
 /// Newest helper values waiting for the main-thread timer.
@@ -187,17 +204,27 @@ fn adapter_path() -> Option<PathBuf> {
     sibling.is_file().then_some(sibling)
 }
 
+fn transit_duration(captured_ns: u64, received_ns: u64) -> Duration {
+    if captured_ns == 0 {
+        return Duration::ZERO;
+    }
+    Duration::from_nanos(received_ns.saturating_sub(captured_ns))
+}
+
 fn read_loop(mut stdout: impl Read) {
     loop {
         match read_message(&mut stdout) {
             Ok(Some(Incoming::Track(track))) => {
                 *lock_or_recover(&PENDING_TRACK) = Some(track);
             }
-            Ok(Some(Incoming::Timing(timing))) => {
+            Ok(Some(Incoming::Timing(frame))) => {
                 let observed_at = Instant::now();
+                let received_ns = monotonic_ns();
+                let transit = transit_duration(frame.captured_monotonic_ns, received_ns);
                 *lock_or_recover(&PENDING_TIMING) = Some(TimingSample {
-                    timing,
+                    timing: frame.timing,
                     observed_at,
+                    transit,
                 });
             }
             Ok(None) => break,
@@ -206,5 +233,35 @@ fn read_loop(mut stdout: impl Read) {
                 break;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{monotonic_ns, transit_duration};
+    use std::time::Duration;
+
+    #[test]
+    fn measures_and_saturates_frame_transit() {
+        assert_eq!(
+            transit_duration(1_000_000_000, 1_040_000_000),
+            Duration::from_millis(40)
+        );
+        assert_eq!(
+            transit_duration(1_000_000_000, 1_000_000_000),
+            Duration::ZERO
+        );
+        assert_eq!(transit_duration(0, 1_040_000_000), Duration::ZERO);
+        assert_eq!(
+            transit_duration(2_000_000_000, 1_000_000_000),
+            Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn monotonic_clock_is_available() {
+        let first = monotonic_ns();
+        let second = monotonic_ns();
+        assert!(second >= first);
     }
 }

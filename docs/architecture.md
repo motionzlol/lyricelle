@@ -43,7 +43,7 @@ main.rs
   │           ├── mod.rs        Touch Bar policy, playback clock, dynamic regions, lifecycle
   │           ├── build.rs      AppKit construction of the bar views and strip item
   │           ├── track.rs      title/artist/cover updates and lyric-region sizing
-  │           ├── time.rs       playback time formatting
+  │           ├── time.rs       playback time formatting and anchor back-dating
   │           ├── awake.rs      keep-awake assertions while playing with the bar open
   │           ├── backlight.rs  Intel Touch Bar HID backlight guard
   │           ├── private.rs    private DFRFoundation / NSTouchBar lookups
@@ -61,8 +61,9 @@ crates/adapter/            separate cdylib loaded by /usr/bin/perl
   src/lib.rs               entry points and poll/stream loop
   src/ffi.rs               minimal Objective-C, libc, and libdispatch bindings
   src/mediaremote.rs       MediaRemote loading, query block, snapshot queries
-  src/snapshot.rs          snapshot extraction and timing sanitization
-  src/protocol.rs          frame encoding and timing-change detection
+  src/snapshot.rs          snapshot extraction
+  src/timing.rs            timing extrapolation, tracker, monotonic clock
+  src/protocol.rs          frame encoding
   src/commands.rs          stdin playback commands forwarded to MediaRemote
 ```
 
@@ -75,7 +76,8 @@ crates/adapter/            separate cdylib loaded by /usr/bin/perl
   and returns a readable error if one is missing.
 - **`touchbar/mod.rs`** owns the bar's policy and single `Mutex<Option<State>>`.
   Its crate-visible surface is small: `install(delegate, idle_text)`,
-  `set_now_playing(&Track)`, `set_playback_timing(PlaybackTiming, observed_at)`,
+  `set_now_playing(&Track)`,
+  `set_playback_timing(PlaybackTiming, observed_at, transit)`,
   `refresh_playback_time()`, `set_lyrics_status(LyricsStatus)`,
   `refresh_lyrics()`, `present()`, `minimize()`, and `dismiss()`. It holds the
   shared `TimeAnchor` playback clock and the lyric region geometry.
@@ -108,14 +110,16 @@ crates/adapter/            separate cdylib loaded by /usr/bin/perl
   and status codes; `json.rs` is a minimal JSON reader; `parse/` turns lrc.red
   TTML, LRCLIB Lyricsfile YAML, and enhanced LRC into the shared line model.
 - **`now_playing/`** owns the helper process and the reader thread. The thread
-  parses binary frames into `Track` and `PlaybackTiming` values
-  (`frames.rs`), stamps each timing frame with `Instant::now()` as
-  `TimingSample`, and leaves the newest ones in pending slots; the main-loop
-  timer takes them and calls into `touchbar` and `lyrics`.
+  parses binary frames into `Track` and `PlaybackTiming` values (`frames.rs`),
+  computes each timing frame's transit from its monotonic capture stamp, stores
+  a `TimingSample` with the receipt instant and transit in a pending slot, and
+  leaves the newest samples for the main-loop timer to pass into `touchbar`
+  and `lyrics`.
 - **`crates/adapter`** is a separate `cdylib` with no dependency on the app
   crate. `lib.rs` exposes `lyricelle_adapter_stream` to Perl and runs the poll
   loop; `ffi.rs` holds the raw bindings, `mediaremote.rs` loads MediaRemote
-  and runs its async query block, `snapshot.rs` extracts metadata and timing,
+  and runs its async query block, `snapshot.rs` extracts metadata and raw
+  timing observations, `timing.rs` holds the pure monotonic `TimingTracker`,
   `protocol.rs` encodes frames, and `commands.rs` reads command bytes from
   stdin.
 - **`app.rs`** owns the `NSApplication` lifecycle and the generated Objective-C
@@ -160,15 +164,22 @@ The loader loads the dylib with `DynaLoader::dl_load_file`, installs the exporte
    a slow callback from a query that already timed out is discarded rather than
    resolved against a later query, and waits up to 2 s. On timeout the stream
    loop keeps its previous snapshot and retries on the next 500 ms poll instead
-   of emitting an empty track. The elapsed value is advanced to the current
-   time using the reported playback rate and
+   of emitting an empty track. Timing fields are read first and stamped with
+   the shared monotonic clock (`CLOCK_UPTIME_RAW`) and wall clock before the
+   artwork copy. `TimingTracker` anchors a new
+   `(elapsed, rate, timestamp)` tuple from
    `kMRMediaRemoteNowPlayingInfoTimestamp` (MediaRemote otherwise keeps
-   returning the track-start position for the whole song).
-3. Compares metadata (title/artist/album/artwork) and timing separately. It
-   writes a metadata frame only when the track changes; it writes a timing
-   frame only when the playback rate changes, the duration changes, or the
-   reported position jumps by more than a second (a seek), then sleeps 500 ms
-   and polls again.
+   returning the track-start position for the whole song) and advances an
+   unchanged tuple monotonically, so wall-clock steps and missing timestamps do
+   not disturb steady playback.
+3. Compares metadata (title/artist/album/artwork) and track identity
+   (title/artist). It writes a metadata frame only when metadata changes and
+   resets the tracker only on a title/artist change, so album or artwork
+   enrichment does not move the playback clock. After any metadata frame write
+   finishes, it computes timing from the monotonic tracker, stamps the shared
+   monotonic capture instant, and writes a timing frame on every 500 ms poll.
+   The periodic frame keeps playback on one monotonic trajectory and lets a
+   delayed or stale first anchor self-correct on the next poll.
 4. A second thread reads single-byte playback commands from stdin and calls
    `MRMediaRemoteSendCommand` for `P` (previous), `T` (toggle play/pause), and
    `N` (next). `MRMediaRemoteSendCommand` returns a Boolean; failures are
@@ -180,16 +191,19 @@ Frame formats (little-endian):
 "LYRICE01" | title_len:u32 | artist_len:u32 | album_len:u32 | art_len:u32
 title_utf8 | artist_utf8 | album_utf8 | artwork_bytes
 
-"LYRITM01" | elapsed:f64 | duration:f64 | rate:f64
+"LYRITM02" | elapsed:f64 | duration:f64 | rate:f64 | captured_monotonic_ns:u64
 ```
 
 All-zero metadata lengths mean nothing is playing. Timing frames are a fixed
-32 bytes: seconds and a rate (1.0 playing, 0.0 paused), so timing updates never
-re-send artwork. In `now_playing/mod.rs`, a reader thread runs `read_message`
-(from `frames.rs`) in a loop, dispatches on the 8-byte magic, validates sizes/values, stores the newest
-`Track` and `PlaybackTiming` in separate pending slots, and drops them if the
-helper exits. `now_playing::stop` closes the pipe, kills, and reaps the child on
-normal termination.
+40 bytes: seconds, a rate (1.0 playing, 0.0 paused), and the monotonic instant
+when `elapsed` was computed, so timing updates never re-send artwork. In
+`now_playing/mod.rs`, a reader thread runs `read_message` (from `frames.rs`) in
+a loop, dispatches on the 8-byte magic, validates sizes/values, subtracts
+`captured_monotonic_ns` from its own `CLOCK_UPTIME_RAW` receipt instant to get
+the frame's transit time, stores the newest `Track` and `TimingSample` in
+separate pending slots, and drops them if the helper exits.
+`now_playing::stop` closes the pipe, kills, and reaps the child on normal
+termination.
 
 The helper is located at `Contents/Resources/liblyricelle_adapter.dylib` in the
 bundle, at `liblyricelle_adapter.dylib` next to a development binary, or at
@@ -278,23 +292,28 @@ No permissions are required; the Apple Silicon backend uses private APIs that
 
 ## Playback time
 
-The helper sends a timing anchor `(elapsed, duration, rate)` captured at query
-time. The reader thread stamps the frame with `Instant::now()` when it arrives;
-`touchbar::set_playback_timing` stores that instant as the local anchor, so
-waiting up to one 0.1 s main-loop tick does not delay the clock. Locally the
-app computes
+The helper sends a timing anchor `(elapsed, duration, rate)` together with the
+shared monotonic instant (`captured_monotonic_ns`) at which `elapsed` was
+computed. The reader measures how long the frame spent in transit;
+`touchbar::set_playback_timing` back-dates the receipt instant by that transit
+before storing the local `TimeAnchor`, so artwork transfer, pipe latency,
+reader scheduling, and waiting up to one 0.1 s main-loop tick do not delay the
+clock. Timing frames are sent on every 500 ms poll, keeping unchanged
+MediaRemote tuples on one monotonic trajectory and replacing stale or delayed
+anchors automatically. Locally the app computes
 
 ```text
 elapsed_now = clamp(elapsed + rate * seconds_since_anchor, 0, duration)
 ```
 
 and renders `m:ss / m:ss` (floor to whole seconds, clamping at the duration).
-When the track pauses, the helper's rate change produces a timing frame with
-`rate = 0`, so the label holds; when a seek happens, the adapter's jump
-detection sends a fresh anchor. The label is only updated through
-`setStringValue:` when the formatted text actually changes, and a monospaced
-digit font keeps it from jittering. While nothing is playing the label is
-cleared.
+When the track pauses, the helper's `rate = 0` holds the label; when a seek or
+track change happens, the adapter re-anchors and the next poll delivers it. A
+future-dated player timestamp is kept as a negative internal offset and clamped
+at zero for display until the reference passes. The label is only updated
+through `setStringValue:` when the formatted text actually changes, and a
+monospaced digit font keeps it from jittering. While nothing is playing the
+label is cleared.
 
 ## Lyrics pipeline
 
@@ -395,8 +414,9 @@ are dropped. Backing vocals are separated from the lead:
   order into one backing lane. Overlapping lines that extend well past the lead
   (some duets) stay sequential at their entry times.
 
-The adapter's metadata/timing frame for a track arrives together, so the
-duration is already available when lyrics are requested.
+The adapter writes the metadata frame (when needed) followed immediately by a
+timing frame on every poll, so the duration is already available when lyrics
+are requested.
 
 **Active line, dots, and sweep.** With `LINE_LEAD = 0.55 s`, line `i`'s entry
 time is `max(lines[i].start - LINE_LEAD, max end of earlier lines)`, except
@@ -546,7 +566,9 @@ fixed small margin | main item | fixed small margin
       `NSImageView` inside fills the box, stretches the square artwork, and is
       clipped by the same corner radius.
     - A **♪** placeholder label inside the box, shown when no artwork is
-      available (and while idle).
+      available (and while idle). Its frame height is set to the label's
+      intrinsic line height and centered vertically in the box, because
+      `NSTextField` otherwise draws the line at the top of its frame.
     - A bold 13 pt white title label and an 11 pt grey artist label below it,
       both single-line with tail truncation. Their frames are sized to the
       actual text + 20 pt padding, capped at 300 pt. If the track has no
@@ -682,7 +704,7 @@ already made it an accessory) but keeps a bare binary usable for development.
   frame).
 - **Reuse the timing anchors.** Both the time label and lyric sweep read the
   same `TimeAnchor`. If new timing fields are ever needed, version the adapter
-  frames (`LYRICE01`/`LYRITM01`) rather than changing them in place.
+  frames (`LYRICE01`/`LYRITM02`) rather than changing them in place.
 - **Adding a lyrics source.** Extend `lyrics/providers/mod.rs` and normalize
   its output through `lyrics/parse/mod.rs` into `Lyrics`; the service
   generation/cache logic and all Touch Bar rendering stay unchanged.

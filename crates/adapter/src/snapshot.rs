@@ -3,10 +3,11 @@
 use std::ffi::{c_char, CStr};
 use std::slice;
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::ffi::{c_bool, class, msg, Bool, Id};
 use crate::mediaremote::MediaRemote;
+use crate::timing::{RawTiming, TimingObservation};
 
 const MAX_TEXT_BYTES: usize = 64 * 1024;
 const MAX_ARTWORK_BYTES: usize = 16 * 1024 * 1024;
@@ -17,35 +18,22 @@ pub(super) struct Snapshot {
     pub(super) artist: String,
     pub(super) album: String,
     pub(super) artwork: Vec<u8>,
-    pub(super) timing: Timing,
+    pub(super) timing: TimingObservation,
 }
 
 impl Snapshot {
+    /// Whether anything shown in the now-playing block or artwork changed.
     pub(super) fn metadata_differs(&self, other: &Self) -> bool {
         self.title != other.title
             || self.artist != other.artist
             || self.album != other.album
             || self.artwork != other.artwork
     }
-}
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(super) struct Timing {
-    pub(super) elapsed: f64,
-    pub(super) duration: f64,
-    pub(super) rate: f64,
-}
-
-impl Timing {
-    pub(super) fn sanitized(mut self) -> Self {
-        self.elapsed = sanitize_non_negative(self.elapsed);
-        self.duration = sanitize_non_negative(self.duration);
-        self.rate = if self.rate.is_finite() {
-            self.rate.clamp(0.0, 16.0)
-        } else {
-            0.0
-        };
-        self
+    /// Whether the actual track changed. Album or artwork enrichment should
+    /// not reset the playback clock.
+    pub(super) fn track_differs(&self, other: &Self) -> bool {
+        self.title != other.title || self.artist != other.artist
     }
 }
 
@@ -55,33 +43,19 @@ pub(super) fn lock_or_recover<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, 
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn sanitize_non_negative(value: f64) -> f64 {
-    if value.is_finite() {
-        value.max(0.0)
-    } else {
-        0.0
-    }
-}
-
 pub(super) unsafe fn extract_snapshot(remote: &MediaRemote, info: Id) -> Snapshot {
-    let mut timing = Timing {
+    // Capture the raw timing and clocks before copying artwork: the tracker
+    // advances elapsed monotonically from `sampled_at`, so later copy, pipe,
+    // and reader delays are included in the extrapolation.
+    let raw = RawTiming {
         elapsed: number_value(info, remote.elapsed_key),
         duration: number_value(info, remote.duration_key),
         rate: number_value(info, remote.playback_rate_key),
-    }
-    .sanitized();
-
-    // The elapsed value corresponds to the stored timestamp; advance it to now.
-    if let (Some(timestamp), Some(now)) = (
-        date_value(info, remote.timestamp_key),
-        current_unix_seconds(),
-    ) {
-        let delta = (now - timestamp).max(0.0);
-        timing.elapsed += delta * timing.rate;
-        if timing.duration > 0.0 {
-            timing.elapsed = timing.elapsed.min(timing.duration);
-        }
-    }
+        timestamp: date_value(info, remote.timestamp_key),
+    };
+    let sampled_at = Instant::now();
+    let sampled_unix = current_unix_seconds();
+    let timing = TimingObservation::new(raw, sampled_at, sampled_unix);
 
     Snapshot {
         title: string_value(info, remote.title_key),
@@ -194,48 +168,70 @@ unsafe fn date_value(dictionary: Id, key: Option<Id>) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::timing::{RawTiming, TimingObservation};
+    use std::time::Instant;
 
-    #[test]
-    fn timing_sanitizes_bad_numbers() {
-        let timing = Timing {
-            elapsed: f64::NAN,
-            duration: -5.0,
-            rate: f64::INFINITY,
-        }
-        .sanitized();
-        assert_eq!(
-            timing,
-            Timing {
-                elapsed: 0.0,
-                duration: 0.0,
-                rate: 0.0,
-            }
-        );
+    fn observation(elapsed: f64) -> TimingObservation {
+        TimingObservation::new(
+            RawTiming {
+                elapsed,
+                duration: 100.0,
+                rate: 1.0,
+                timestamp: Some(1_000.0),
+            },
+            Instant::now(),
+            Some(1_000.0),
+        )
     }
 
     #[test]
     fn metadata_change_ignores_timing_progress() {
         let a = Snapshot {
             title: "Song".into(),
-            timing: Timing {
-                elapsed: 1.0,
-                duration: 100.0,
-                rate: 1.0,
-            },
+            timing: observation(1.0),
             ..Snapshot::default()
         };
         let b = Snapshot {
-            timing: Timing {
-                elapsed: 2.0,
-                ..a.timing
-            },
+            timing: observation(2.0),
             ..a.clone()
         };
         assert!(!a.metadata_differs(&b));
+        assert!(!a.track_differs(&b));
         let c = Snapshot {
             title: "Other".into(),
             ..b
         };
         assert!(a.metadata_differs(&c));
+        assert!(a.track_differs(&c));
+    }
+
+    #[test]
+    fn artwork_update_is_metadata_change_not_track_change() {
+        let a = Snapshot {
+            title: "Song".into(),
+            artist: "Artist".into(),
+            album: "Album".into(),
+            ..Snapshot::default()
+        };
+        let artwork = Snapshot {
+            artwork: vec![1, 2, 3],
+            ..a.clone()
+        };
+        assert!(a.metadata_differs(&artwork));
+        assert!(!a.track_differs(&artwork));
+
+        let album = Snapshot {
+            album: "Deluxe".into(),
+            ..a.clone()
+        };
+        assert!(a.metadata_differs(&album));
+        assert!(!a.track_differs(&album));
+
+        let artist = Snapshot {
+            artist: "Other".into(),
+            ..a.clone()
+        };
+        assert!(a.metadata_differs(&artist));
+        assert!(a.track_differs(&artist));
     }
 }

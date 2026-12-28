@@ -1,6 +1,6 @@
 //! Playback-time formatting.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::now_playing::PlaybackTiming;
 
@@ -17,6 +17,12 @@ fn format_time(seconds: f64) -> String {
         0
     };
     format!("{}:{:02}", total / 60, total % 60)
+}
+
+/// Back-dates the reader's receipt instant by the frame's transit time so the
+/// anchor refers to when the adapter sampled the timing.
+pub(super) fn anchor_captured_at(observed_at: Instant, transit: Duration) -> Instant {
+    observed_at.checked_sub(transit).unwrap_or(observed_at)
 }
 
 /// Renders `elapsed / duration` for a timing anchor sampled
@@ -50,8 +56,36 @@ pub(super) fn format_progress(timing: &PlaybackTiming, elapsed_since_anchor: f64
 
 #[cfg(test)]
 mod tests {
-    use super::{format_progress, format_time};
+    use super::{anchor_captured_at, format_progress, format_time};
     use crate::now_playing::PlaybackTiming;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn anchor_time_is_backdated_by_transport() {
+        let observed_at = Instant::now();
+        assert_eq!(anchor_captured_at(observed_at, Duration::ZERO), observed_at);
+
+        let transit = Duration::from_millis(40);
+        let captured_at = anchor_captured_at(observed_at, transit);
+        assert_eq!(observed_at.duration_since(captured_at), transit);
+
+        assert_eq!(
+            anchor_captured_at(observed_at, Duration::from_secs(u64::MAX)),
+            observed_at
+        );
+    }
+
+    #[test]
+    fn backdated_anchor_excludes_the_transport_delay() {
+        let observed_at = Instant::now();
+        let transit = Duration::from_millis(40);
+        let captured_at = anchor_captured_at(observed_at, transit);
+        let elapsed_at_observed = 15.0
+            + observed_at
+                .saturating_duration_since(captured_at)
+                .as_secs_f64();
+        assert!((elapsed_at_observed - 15.04).abs() < 1e-9);
+    }
 
     #[test]
     fn formats_times_as_minutes_and_two_digit_seconds() {

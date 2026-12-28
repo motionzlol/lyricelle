@@ -5,14 +5,21 @@ use std::io::{self, Read};
 use super::{PlaybackTiming, Track};
 
 const FRAME_MAGIC: &[u8; 8] = b"LYRICE01";
-const TIMING_MAGIC: &[u8; 8] = b"LYRITM01";
+const TIMING_MAGIC: &[u8; 8] = b"LYRITM02";
 const MAX_TEXT_LEN: usize = 64 * 1024;
 const MAX_ARTWORK_LEN: usize = 16 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct TimingFrame {
+    pub(super) timing: PlaybackTiming,
+    /// Shared monotonic-clock instant (nanoseconds) when `timing` was sampled.
+    pub(super) captured_monotonic_ns: u64,
+}
 
 #[derive(Debug)]
 pub(super) enum Incoming {
     Track(Track),
-    Timing(PlaybackTiming),
+    Timing(TimingFrame),
 }
 
 /// Reads one binary frame. `Ok(None)` means the helper closed stdout cleanly.
@@ -73,12 +80,13 @@ fn read_track(reader: &mut impl Read) -> io::Result<Track> {
     })
 }
 
-fn read_timing(reader: &mut impl Read) -> io::Result<PlaybackTiming> {
-    let mut bytes = [0u8; 24];
+fn read_timing(reader: &mut impl Read) -> io::Result<TimingFrame> {
+    let mut bytes = [0u8; 32];
     reader.read_exact(&mut bytes)?;
 
+    let (timing_bytes, captured_bytes) = bytes.split_at(24);
     let mut values = [0f64; 3];
-    let (chunks, _) = bytes.as_chunks::<8>();
+    let (chunks, _) = timing_bytes.as_chunks::<8>();
     for (index, chunk) in chunks.iter().enumerate() {
         values[index] = f64::from_le_bytes(*chunk);
     }
@@ -95,11 +103,17 @@ fn read_timing(reader: &mut impl Read) -> io::Result<PlaybackTiming> {
             "timing frame has an invalid value",
         ));
     }
+    let captured_bytes: [u8; 8] = captured_bytes
+        .try_into()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "timing frame is too short"))?;
 
-    Ok(PlaybackTiming {
-        elapsed,
-        duration,
-        rate,
+    Ok(TimingFrame {
+        timing: PlaybackTiming {
+            elapsed,
+            duration,
+            rate,
+        },
+        captured_monotonic_ns: u64::from_le_bytes(captured_bytes),
     })
 }
 
@@ -111,7 +125,7 @@ fn read_field(reader: &mut impl Read, length: usize) -> io::Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{read_message, Incoming, FRAME_MAGIC, TIMING_MAGIC};
+    use super::{read_message, Incoming, TimingFrame, FRAME_MAGIC, TIMING_MAGIC};
     use crate::now_playing::{MediaCommand, PlaybackTiming, Track};
     use std::io::Cursor;
 
@@ -122,7 +136,7 @@ mod tests {
         }
     }
 
-    fn read_timing_frame(frame: Vec<u8>) -> PlaybackTiming {
+    fn read_timing_frame(frame: Vec<u8>) -> TimingFrame {
         match read_message(&mut Cursor::new(frame)).unwrap().unwrap() {
             Incoming::Timing(timing) => timing,
             Incoming::Track(_) => panic!("expected a timing frame"),
@@ -153,11 +167,12 @@ mod tests {
         frame
     }
 
-    fn encode_timing(elapsed: f64, duration: f64, rate: f64) -> Vec<u8> {
+    fn encode_timing(elapsed: f64, duration: f64, rate: f64, captured_ns: u64) -> Vec<u8> {
         let mut frame = TIMING_MAGIC.to_vec();
         for value in [elapsed, duration, rate] {
             frame.extend_from_slice(&value.to_le_bytes());
         }
+        frame.extend_from_slice(&captured_ns.to_le_bytes());
         frame
     }
 
@@ -184,21 +199,22 @@ mod tests {
 
     #[test]
     fn parses_a_timing_frame() {
-        let timing = read_timing_frame(encode_timing(15.5, 222.0, 1.0));
+        let frame = read_timing_frame(encode_timing(15.5, 222.0, 1.0, 1_234_567_890));
         assert_eq!(
-            timing,
+            frame.timing,
             PlaybackTiming {
                 elapsed: 15.5,
                 duration: 222.0,
                 rate: 1.0,
             }
         );
+        assert_eq!(frame.captured_monotonic_ns, 1_234_567_890);
     }
 
     #[test]
     fn parses_track_and_timing_frames_in_sequence() {
         let mut stream = encode("Song", "Artist", "Album", &[]);
-        stream.extend_from_slice(&encode_timing(1.0, 3.0, 1.0));
+        stream.extend_from_slice(&encode_timing(1.0, 3.0, 1.0, 42));
 
         let mut reader = Cursor::new(stream);
         assert!(matches!(
@@ -207,13 +223,16 @@ mod tests {
         ));
         assert_eq!(
             match read_message(&mut reader).unwrap() {
-                Some(Incoming::Timing(timing)) => Some(timing),
+                Some(Incoming::Timing(frame)) => Some(frame),
                 _ => None,
             },
-            Some(PlaybackTiming {
-                elapsed: 1.0,
-                duration: 3.0,
-                rate: 1.0,
+            Some(TimingFrame {
+                timing: PlaybackTiming {
+                    elapsed: 1.0,
+                    duration: 3.0,
+                    rate: 1.0,
+                },
+                captured_monotonic_ns: 42,
             })
         );
         assert!(read_message(&mut reader).unwrap().is_none());
@@ -221,9 +240,10 @@ mod tests {
 
     #[test]
     fn rejects_invalid_timing_values() {
-        let error = read_message(&mut Cursor::new(encode_timing(f64::NAN, 3.0, 1.0))).unwrap_err();
+        let error =
+            read_message(&mut Cursor::new(encode_timing(f64::NAN, 3.0, 1.0, 0))).unwrap_err();
         assert!(error.to_string().contains("invalid"));
-        let error = read_message(&mut Cursor::new(encode_timing(1.0, -3.0, 1.0))).unwrap_err();
+        let error = read_message(&mut Cursor::new(encode_timing(1.0, -3.0, 1.0, 0))).unwrap_err();
         assert!(error.to_string().contains("invalid"));
     }
 
@@ -235,8 +255,13 @@ mod tests {
     }
 
     #[test]
-    fn rejects_bad_magic() {
+    fn rejects_bad_magic_and_old_timing_frames() {
         let error = read_message(&mut Cursor::new(b"NOTMAGIC".to_vec())).unwrap_err();
+        assert!(error.to_string().contains("magic"));
+
+        let mut old = b"LYRITM01".to_vec();
+        old.extend_from_slice(&[0u8; 24]);
+        let error = read_message(&mut Cursor::new(old)).unwrap_err();
         assert!(error.to_string().contains("magic"));
     }
 

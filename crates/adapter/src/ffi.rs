@@ -3,6 +3,9 @@
 use std::ffi::{c_char, c_int, c_void, CStr};
 
 pub(super) const RTLD_NOW: c_int = 2;
+/// `CLOCK_UPTIME_RAW` from `<time.h>`: the monotonic clock Rust's `Instant`
+/// uses on macOS.
+pub(super) const CLOCK_UPTIME_RAW: c_int = 8;
 
 #[repr(C)]
 pub(super) struct ObjcObject {
@@ -44,6 +47,7 @@ extern "C" {
     pub(super) fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
 
     pub(super) fn dispatch_get_global_queue(identifier: i64, flags: u64) -> *mut c_void;
+    pub(super) fn clock_gettime_nsec_np(clock_id: c_int) -> u64;
 }
 
 macro_rules! msg {

@@ -106,7 +106,7 @@ unsafe extern "C" fn on_main_loop_tick(_this: Id, _cmd: objc::Sel, _timer: Id) {
     let update = now_playing::take_update();
     if let Some(sample) = update.timing {
         *lock_or_recover(&CURRENT_DURATION) = sample.timing.duration;
-        touchbar::set_playback_timing(sample.timing, sample.observed_at);
+        touchbar::set_playback_timing(sample.timing, sample.observed_at, sample.transit);
     }
     if let Some(track) = update.track {
         touchbar::set_now_playing(&track);
