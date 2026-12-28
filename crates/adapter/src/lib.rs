@@ -9,10 +9,10 @@
 //!
 //! - `lyricelle_adapter_get`    writes the current metadata + timing frames and
 //!   returns.
-//! - `lyricelle_adapter_stream` writes metadata whenever the track changes and
-//!   timing whenever playback position/rate changes, and never returns (until
-//!   stdout closes). While streaming it also accepts single-letter playback
-//!   commands on stdin (`P` previous, `T` toggle play/pause, `N` next).
+//! - `lyricelle_adapter_stream` writes metadata whenever it changes and a
+//!   timing frame on every poll, and never returns (until stdout closes). While
+//!   streaming it also accepts single-letter playback commands on stdin
+//!   (`P` previous, `T` toggle play/pause, `N` next).
 //!
 //! Frame formats (little-endian):
 //!
@@ -20,12 +20,15 @@
 //! "LYRICE01" | title_len:u32 | artist_len:u32 | album_len:u32 | art_len:u32
 //! title_utf8 | artist_utf8 | album_utf8 | artwork_bytes
 //!
-//! "LYRITM01" | elapsed:f64 | duration:f64 | rate:f64
+//! "LYRITM02" | elapsed:f64 | duration:f64 | rate:f64 | captured_monotonic_ns:u64
 //! ```
 //!
 //! An empty track is encoded with all four lengths set to zero. Timing values
-//! are seconds; rate is 1.0 while playing and 0.0 while paused. Timing frames
-//! are tiny and separate from the artwork-bearing metadata frames.
+//! are seconds; rate is 1.0 while playing and 0.0 while paused.
+//! `captured_monotonic_ns` is the shared uptime clock (`CLOCK_UPTIME_RAW`)
+//! instant at which `elapsed` was computed, letting the app subtract transport
+//! delay. Timing frames are tiny and separate from the artwork-bearing metadata
+//! frames.
 
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
@@ -34,14 +37,16 @@ mod ffi;
 mod mediaremote;
 mod protocol;
 mod snapshot;
+mod timing;
 
 use std::io;
 use std::time::{Duration, Instant};
 
 use commands::spawn_command_reader;
 use mediaremote::{media_remote, query_inbox, query_snapshot};
-use protocol::{timing_needs_update, write_metadata_frame, write_timing_frame};
-use snapshot::{Snapshot, Timing};
+use protocol::{write_metadata_frame, write_timing_frame};
+use snapshot::Snapshot;
+use timing::{monotonic_ns, TimingTracker};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
 
@@ -61,7 +66,10 @@ pub unsafe extern "C" fn lyricelle_adapter_get() {
     let stdout = io::stdout();
     let mut out = stdout.lock();
     let _ = write_metadata_frame(&mut out, &snapshot);
-    let _ = write_timing_frame(&mut out, &snapshot.timing);
+    let mut tracker = TimingTracker::new();
+    let written_at = Instant::now();
+    let timing = tracker.observe(snapshot.timing, written_at);
+    let _ = write_timing_frame(&mut out, &timing, monotonic_ns());
 }
 
 /// Streams metadata and timing frames until stdout closes, and sends playback
@@ -81,7 +89,7 @@ pub unsafe extern "C" fn lyricelle_adapter_stream() {
 
     let stdout = io::stdout();
     let mut last_metadata: Option<Snapshot> = None;
-    let mut last_timing: Option<(Timing, Instant)> = None;
+    let mut tracker = TimingTracker::new();
 
     loop {
         let Some(snapshot) = query_snapshot(inbox) else {
@@ -93,29 +101,29 @@ pub unsafe extern "C" fn lyricelle_adapter_stream() {
         let metadata_changed = last_metadata
             .as_ref()
             .is_none_or(|previous| previous.metadata_differs(&snapshot));
-        let now = Instant::now();
+        let track_changed = last_metadata
+            .as_ref()
+            .is_none_or(|previous| previous.track_differs(&snapshot));
+        if track_changed {
+            tracker.reset();
+        }
+
+        let mut out = stdout.lock();
+        if metadata_changed && write_metadata_frame(&mut out, &snapshot).is_err() {
+            return;
+        }
+        // Sample timing after any blocking metadata write so adapter-side copy
+        // and pipe time are part of the tracker's monotonic advancement.
+        let written_at = Instant::now();
+        let timing = tracker.observe(snapshot.timing, written_at);
+        let captured_monotonic_ns = monotonic_ns();
+        if write_timing_frame(&mut out, &timing, captured_monotonic_ns).is_err() {
+            return;
+        }
+        drop(out);
 
         if metadata_changed {
-            let mut out = stdout.lock();
-            if write_metadata_frame(&mut out, &snapshot).is_err()
-                || write_timing_frame(&mut out, &snapshot.timing).is_err()
-            {
-                return;
-            }
-            drop(out);
-            last_metadata = Some(snapshot.clone());
-            last_timing = Some((snapshot.timing, now));
-        } else if let Some((previous, previous_at)) = last_timing {
-            let predicted_elapsed =
-                previous.elapsed + previous.rate * previous_at.elapsed().as_secs_f64();
-            if timing_needs_update(previous, predicted_elapsed, &snapshot.timing) {
-                let mut out = stdout.lock();
-                if write_timing_frame(&mut out, &snapshot.timing).is_err() {
-                    return;
-                }
-                drop(out);
-                last_timing = Some((snapshot.timing, now));
-            }
+            last_metadata = Some(snapshot);
         }
         std::thread::sleep(POLL_INTERVAL);
     }

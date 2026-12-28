@@ -15,7 +15,7 @@ mod track;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::lyrics::LyricsStatus;
 use crate::now_playing::{PlaybackTiming, Track};
@@ -24,7 +24,7 @@ use crate::sync::lock_or_recover;
 
 use build::{build_state, set_label_text};
 use private::PrivateApi;
-use time::{format_progress, TimeAnchor};
+use time::{anchor_captured_at, format_progress, TimeAnchor};
 use track::apply_now_playing;
 
 // Stable Touch Bar item identifiers; changing them orphans the system's saved
@@ -232,15 +232,16 @@ pub(crate) fn set_now_playing(track: &Track) {
 }
 
 /// Starts a new playback-timing anchor. `observed_at` is when the reader thread
-/// received the frame.
-pub(crate) fn set_playback_timing(timing: PlaybackTiming, observed_at: Instant) {
+/// received the frame and `transit` is how long the frame spent in transit from
+/// the adapter.
+pub(crate) fn set_playback_timing(timing: PlaybackTiming, observed_at: Instant, transit: Duration) {
     let now = Instant::now();
     let mut display = lock_or_recover(&TIME);
     display.anchor =
         (timing.elapsed.is_finite() && timing.duration.is_finite() && timing.rate.is_finite())
             .then_some(TimeAnchor {
                 timing,
-                captured_at: observed_at.min(now),
+                captured_at: anchor_captured_at(observed_at, transit).min(now),
             });
     drop(display);
     update_awake();
