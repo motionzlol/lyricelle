@@ -94,6 +94,7 @@ extern "C" {
     pub(crate) fn objc_registerClassPair(cls: Id);
     pub(crate) fn class_addMethod(cls: Id, name: Sel, imp: Imp, types: *const c_char) -> Bool;
     pub(crate) fn class_getClassMethod(cls: Id, name: Sel) -> Method;
+    pub(crate) fn class_getInstanceMethod(cls: Id, name: Sel) -> Method;
     pub(crate) fn method_getImplementation(method: Method) -> Imp;
     pub(crate) fn objc_msgSend();
 }
@@ -147,6 +148,16 @@ pub(crate) unsafe fn sel(name: &CStr) -> Sel {
 /// Returns the class-method IMP for `name`, or `None` if unavailable.
 pub(crate) unsafe fn class_method_imp(cls: Id, name: &CStr) -> Option<Imp> {
     let method = class_getClassMethod(cls, sel(name));
+    if method.is_null() {
+        return None;
+    }
+    let implementation = method_getImplementation(method);
+    (!implementation.is_null()).then_some(implementation)
+}
+
+/// Returns the instance-method IMP for `name`, or `None` if unavailable.
+pub(crate) unsafe fn instance_method_imp(cls: Id, name: &CStr) -> Option<Imp> {
+    let method = class_getInstanceMethod(cls, sel(name));
     if method.is_null() {
         return None;
     }
