@@ -6,8 +6,11 @@
 //! prints the result. Network failures are non-fatal.
 
 use std::fmt;
+use std::fs;
+use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 use std::thread;
+use std::time::{Duration, SystemTime};
 
 use crate::config::APP_NAME;
 use crate::lyrics::http;
@@ -15,9 +18,12 @@ use crate::lyrics::json::{self, Value};
 
 const LATEST_RELEASE_URL: &str =
     "https://api.github.com/repos/motionzlol/lyricelle/releases/latest";
+const RELEASES_PREFIX: &str = "https://github.com/motionzlol/lyricelle/releases/";
 const RELEASES_PAGE: &str = "https://github.com/motionzlol/lyricelle/releases/latest";
 const MAX_JSON_BYTES: usize = 512 * 1024;
 const HTTP_TIMEOUT_SECS: u64 = 8;
+const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+const OPT_OUT_ENV: &str = "LYRICELLE_NO_UPDATE_CHECK";
 
 /// A parsed `major.minor.patch` release version.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -34,7 +40,10 @@ impl Version {
             .strip_prefix('v')
             .or_else(|| text.strip_prefix('V'))
             .unwrap_or(text);
-        let mut parts = text.split('.');
+        // Prerelease/build metadata (e.g. `-rc.1`, `+build`) does not change
+        // the numeric ordering used for update checks.
+        let core = text.split(['-', '+']).next().unwrap_or(text);
+        let mut parts = core.split('.');
         let major = parse_number(parts.next()?)?;
         let minor = parse_number(parts.next()?)?;
         let patch = parse_number(parts.next()?)?;
@@ -97,7 +106,7 @@ pub(crate) fn parse_latest_release(body: &[u8]) -> Result<UpdateInfo, String> {
     let url = value
         .get("html_url")
         .and_then(Value::as_str)
-        .filter(|url| url.starts_with("https://"))
+        .filter(|url| url.starts_with(RELEASES_PREFIX))
         .unwrap_or(RELEASES_PAGE)
         .to_owned();
     Ok(UpdateInfo {
@@ -124,24 +133,81 @@ pub(crate) fn check() -> Result<Option<UpdateInfo>, String> {
     Ok((info.version > current_version()).then_some(info))
 }
 
-/// Starts a background update check. Failures are only logged.
+fn automatic_check_disabled() -> bool {
+    matches!(
+        std::env::var_os(OPT_OUT_ENV),
+        Some(value) if !value.is_empty() && value != "0"
+    )
+}
+
+fn stamp_path() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    if home.is_empty() {
+        return None;
+    }
+    Some(
+        PathBuf::from(home)
+            .join("Library")
+            .join("Caches")
+            .join("lyricelle")
+            .join("update-check.stamp"),
+    )
+}
+
+fn within_interval(modified: SystemTime, now: SystemTime) -> bool {
+    now.duration_since(modified)
+        .is_ok_and(|elapsed| elapsed < CHECK_INTERVAL)
+}
+
+fn checked_recently(now: SystemTime) -> bool {
+    let Some(path) = stamp_path() else {
+        return false;
+    };
+    fs::metadata(&path)
+        .and_then(|metadata| metadata.modified())
+        .is_ok_and(|modified| within_interval(modified, now))
+}
+
+fn record_check() {
+    let Some(path) = stamp_path() else {
+        return;
+    };
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if fs::create_dir_all(parent).is_ok() {
+        let _ = fs::write(&path, b"checked\n");
+    }
+}
+
+/// Starts a background update check, at most once per 24 hours. Failures are
+/// only logged. Set `LYRICELLE_NO_UPDATE_CHECK=1` to disable automatic checks.
 pub(crate) fn spawn_check() {
+    if automatic_check_disabled() || checked_recently(SystemTime::now()) {
+        return;
+    }
     let spawned = thread::Builder::new()
         .name("update-check".to_owned())
-        .spawn(|| match check() {
-            Ok(Some(info)) => {
-                eprintln!(
-                    "{APP_NAME}: update available: {} (current {}): {}",
-                    info.tag,
-                    current_version(),
-                    info.url
-                );
-                notify(&info);
+        .spawn(|| {
+            let result = check();
+            match &result {
+                Ok(Some(info)) => {
+                    eprintln!(
+                        "{APP_NAME}: update available: {} (current {}): {}",
+                        info.tag,
+                        current_version(),
+                        info.url
+                    );
+                    notify(info);
+                }
+                Ok(None) => {
+                    eprintln!("{APP_NAME}: up to date ({})", current_version());
+                }
+                Err(error) => eprintln!("{APP_NAME}: update check failed: {error}"),
             }
-            Ok(None) => {
-                eprintln!("{APP_NAME}: up to date ({})", current_version());
+            if result.is_ok() {
+                record_check();
             }
-            Err(error) => eprintln!("{APP_NAME}: update check failed: {error}"),
         });
     if let Err(error) = spawned {
         eprintln!("{APP_NAME}: could not start the update check: {error}");
@@ -165,8 +231,10 @@ end run";
         .arg(&message)
         .arg(title)
         .status();
-    if let Err(error) = result {
-        eprintln!("{APP_NAME}: could not show update notification: {error}");
+    match result {
+        Ok(status) if status.success() => {}
+        Ok(status) => eprintln!("{APP_NAME}: update notification failed ({status})"),
+        Err(error) => eprintln!("{APP_NAME}: could not show update notification: {error}"),
     }
 }
 
@@ -206,6 +274,30 @@ mod tests {
         assert_eq!(Version::parse("1.2.x"), None);
         assert_eq!(Version::parse(""), None);
         assert_eq!(Version::parse("v1.2.3").unwrap().to_string(), "1.2.3");
+        assert_eq!(
+            Version::parse("v0.2.0-rc.1").unwrap(),
+            Version::parse("0.2.0").unwrap()
+        );
+        assert_eq!(
+            Version::parse("0.2.0+build.5").unwrap(),
+            Version::parse("0.2.0").unwrap()
+        );
+        assert_eq!(Version::parse("1.2.3.4"), None);
+    }
+
+    #[test]
+    fn throttles_checks_to_the_check_interval() {
+        use super::{within_interval, CHECK_INTERVAL};
+        use std::time::{Duration, SystemTime};
+
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        assert!(within_interval(now, now));
+        assert!(within_interval(
+            now - (CHECK_INTERVAL - Duration::from_secs(1)),
+            now
+        ));
+        assert!(!within_interval(now - CHECK_INTERVAL, now));
+        assert!(!within_interval(now + Duration::from_secs(60), now));
     }
 
     #[test]
@@ -234,6 +326,12 @@ mod tests {
     #[test]
     fn falls_back_to_releases_page_for_untrusted_urls() {
         let body = br#"{"tag_name": "v0.2.0", "html_url": "javascript:alert(1)"}"#;
+        let info = parse_latest_release(body).unwrap();
+        assert_eq!(
+            info.url,
+            "https://github.com/motionzlol/lyricelle/releases/latest"
+        );
+        let body = br#"{"tag_name": "v0.2.0", "html_url": "https://example.com/releases/v0.2.0"}"#;
         let info = parse_latest_release(body).unwrap();
         assert_eq!(
             info.url,
