@@ -55,11 +55,11 @@ Tap to play or pause, swipe right for the next track, swipe left to go back. Swi
 
 ## 📦 Get it
 
-1. Grab **`Lyricelle-intel.zip`** from the [latest release](https://github.com/motionzlol/lyricelle/releases/latest)
+1. Grab the build for your Mac from the [latest release](https://github.com/motionzlol/lyricelle/releases/latest): **`Lyricelle-arm64.zip`** on Apple Silicon, or **`Lyricelle-intel.zip`** on Intel.
 2. Unzip it and drag `Lyricelle.app` into **Applications**
 3. Open it — first launch, allow it under **System Settings → Privacy & Security → Open Anyway**
 
-> Built for Intel Touch Bar MacBooks. Requires an internet connection the first time you play a song so the lyrics can be fetched; after that they are cached locally and work offline. Not from the App Store and not affiliated with Apple, lrc.red, or LRCLIB.
+> Built for Touch Bar MacBooks (Intel and Apple Silicon). Requires an internet connection the first time you play a song so the lyrics can be fetched; after that they are cached locally and work offline. Not from the App Store and not affiliated with Apple, lrc.red, or LRCLIB.
 
 ## 🛠 Under the hood
 
@@ -78,6 +78,7 @@ git clone https://github.com/motionzlol/lyricelle.git
 cd lyricelle
 ./scripts/run.sh                             # build, replace any running copy, run in the foreground
 ./scripts/build-app.sh                       # build Lyricelle.app for this Mac only
+./scripts/build-app.sh aarch64-apple-darwin  # cross-build the Apple Silicon app bundle
 ./scripts/build-app.sh x86_64-apple-darwin   # cross-build the Intel app bundle
 ```
 

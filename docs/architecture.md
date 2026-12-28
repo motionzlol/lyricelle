@@ -494,7 +494,10 @@ handler.
 
 The Touch Bar service only accepts registrations from a real `.app` bundle, so
 `scripts/build-app.sh` runs `cargo build --workspace --release`, then creates
-`build/Lyricelle.app`:
+`build/Lyricelle.app`. Releases publish one archive per architecture: Intel
+(`x86_64-apple-darwin`, built on `macos-15-intel`) and Apple Silicon
+(`aarch64-apple-darwin`, built on `macos-15`). Both run the shared
+`build-app.sh` script with their Rust target triple:
 
 ```text
 Contents/
