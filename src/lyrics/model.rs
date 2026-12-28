@@ -80,14 +80,16 @@ pub(crate) enum ActiveContent {
 
 impl Lyrics {
     /// Entry time for line `index`, given the latest end among earlier lines.
-    /// Normally the lead-in is `LINE_LEAD` seconds before the line starts, but
-    /// it never cuts an earlier lead line short. When a new line actually
-    /// overlaps a still-playing earlier lead (it starts before that lead ends),
-    /// the new line preempts it at the new line's own lead-in instead.
+    /// Normally the lead-in is `LINE_LEAD` seconds before the line starts and
+    /// never cuts an earlier line short. If an earlier line is still running
+    /// when the new line starts, the new line takes over exactly at its start
+    /// time — never earlier and never after it.
     fn entry_for(index: usize, start: f64, previous_end: f64) -> f64 {
         let lead_in = start - LINE_LEAD;
-        if index == 0 || previous_end > start {
+        if index == 0 {
             lead_in
+        } else if previous_end > start {
+            start
         } else {
             lead_in.max(previous_end)
         }
@@ -104,9 +106,9 @@ impl Lyrics {
     }
 
     /// Index of the line that owns `elapsed` seconds, ignoring dot breaks.
-    /// A new line preempts an earlier line whose lead is still playing when
-    /// the new line starts; otherwise lead lines hand off without cutting the
-    /// previous line's final word short.
+    /// When an earlier line is still running at the new line's start time,
+    /// the new line preempts it exactly at that start time; otherwise earlier
+    /// lines hand off without cutting their final word short.
     pub(crate) fn active_line(&self, elapsed: f64) -> Option<usize> {
         if self.lines.is_empty() || !elapsed.is_finite() {
             return None;
@@ -306,13 +308,26 @@ mod tests {
             word_synced: false,
         };
         // The new line starts while the previous lead is still playing, so it
-        // takes over at its own lead-in time.
+        // takes over exactly when it starts, not earlier.
         assert_eq!(
-            overlapping.active_content(11.44, 30.0),
+            overlapping.active_content(11.99, 30.0),
             Some(ActiveContent::Line(0))
         );
         assert_eq!(
-            overlapping.active_content(12.0 - LINE_LEAD, 30.0),
+            overlapping.active_content(12.0, 30.0),
+            Some(ActiveContent::Line(1))
+        );
+
+        let slight_overlap = Lyrics {
+            lines: vec![line(10.0, 15.2), line(15.0, 17.0)],
+            word_synced: false,
+        };
+        assert_eq!(
+            slight_overlap.active_content(14.99, 30.0),
+            Some(ActiveContent::Line(0))
+        );
+        assert_eq!(
+            slight_overlap.active_content(15.0, 30.0),
             Some(ActiveContent::Line(1))
         );
 

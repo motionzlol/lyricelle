@@ -399,10 +399,10 @@ The adapter's metadata/timing frame for a track arrives together, so the
 duration is already available when lyrics are requested.
 
 **Active line, dots, and sweep.** With `LINE_LEAD = 0.55 s`, line `i`'s entry
-time is `max(lines[i].start - LINE_LEAD, max end of earlier lead lines)`, except
-when the new line starts while an earlier lead line is still playing
-(`previous lead end > lines[i].start`): then the new line preempts it at
-`lines[i].start - LINE_LEAD`. `active_line(elapsed)` returns the latest line
+time is `max(lines[i].start - LINE_LEAD, max end of earlier lines)`, except
+when an earlier line is still running at the new line's start
+(`previous end > lines[i].start`): then the new line preempts it exactly at
+`lines[i].start`, never earlier. `active_line(elapsed)` returns the latest line
 whose entry time has been reached (the first line owns the whole intro). Backing
 tails never delay the next line, and normal non-overlapping lines still hand off
 without cutting the previous line's final word short.
