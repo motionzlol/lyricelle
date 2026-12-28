@@ -2,10 +2,6 @@
   <title id="banner-title">Lyricelle</title>
   <desc id="banner-desc">A black Touch Bar showing the Lyricelle wordmark. The first letters are lit white and the rest are dim grey, with an album tile on the left and three lyric dots on the right.</desc>
   <defs>
-    <linearGradient id="bar" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#1B1B1E"/>
-      <stop offset="1" stop-color="#060607"/>
-    </linearGradient>
     <linearGradient id="sweep" x1="204" y1="0" x2="626" y2="0" gradientUnits="userSpaceOnUse">
       <stop offset="0" stop-color="#FFFFFF"/>
       <stop offset="0.4" stop-color="#FFFFFF"/>
@@ -14,7 +10,7 @@
     </linearGradient>
   </defs>
 
-  <rect x="2" y="2" width="1196" height="276" rx="44" fill="url(#bar)" stroke="#2E2E33" stroke-width="2"/>
+  <rect x="2" y="2" width="1196" height="276" rx="44" fill="#111113" stroke="#2E2E33" stroke-width="2"/>
   <rect x="52" y="3.5" width="1096" height="1.5" rx="0.75" fill="#FFFFFF" opacity="0.07"/>
 
   <rect x="64" y="92" width="96" height="96" rx="22" fill="#26262B"/>
