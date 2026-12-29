@@ -98,7 +98,7 @@ pub(crate) struct Track {
 }
 
 static HELPER: Mutex<Option<Helper>> = Mutex::new(None);
-/// Paired metadata + timing from the newest completed adapter poll.
+// latest paired track + timing from the helper
 static PENDING: Mutex<Option<PendingUpdate>> = Mutex::new(None);
 
 /// Starts the now-playing helper and its reader thread, replacing any previous
@@ -144,8 +144,7 @@ pub(crate) fn start() -> Result<(), String> {
     Ok(())
 }
 
-/// Takes the newest paired metadata and timing frames that arrived since the
-/// last call.
+/// newest paired metadata + timing since the last call
 pub(crate) fn take_update() -> PendingUpdate {
     lock_or_recover(&PENDING).take().unwrap_or_default()
 }
@@ -209,8 +208,8 @@ fn transit_duration(captured_ns: u64, received_ns: u64) -> Duration {
 }
 
 fn read_loop(mut stdout: impl Read) {
-    // Metadata frames are held until the poll's timing frame arrives, so a
-    // new track is never published with the previous poll's timing.
+    // hold metadata until the matching timing frame lands, so a track never
+    // goes out with stale timing
     let mut staged_track: Option<Track> = None;
     loop {
         match read_message(&mut stdout) {
@@ -272,7 +271,7 @@ mod tests {
         *lock_or_recover(&PENDING) = None;
         let mut stream = track_frame("Old");
         stream.extend_from_slice(&timing_frame(1.0, monotonic_ns()));
-        // A metadata frame with no timing frame after it stays staged.
+        // metadata with no timing after it should never get published
         stream.extend_from_slice(&track_frame("Dangling"));
         read_loop(Cursor::new(stream));
 

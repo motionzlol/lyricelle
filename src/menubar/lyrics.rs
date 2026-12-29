@@ -1,11 +1,9 @@
-//! Lyric line rendered into the menu bar status item button.
+//! draws the current lyric line into the menu bar status item.
 //!
-//! Used when lyrics are shown in the menu bar: either asked for with
-//! `--display`, or because the Mac has no Touch Bar. The status button keeps
-//! its menu; its content switches between an attributed title (the `♪` icon or
-//! status text) and a rendered image of the current line with the sung part in
-//! the bright label color. Drawing pixels instead of per-character colors lets
-//! the sweep and the scroll move smoothly, redrawn at up to ~30 fps.
+//! used when lyrics go in the menu bar (--display or no touch bar). button
+//! keeps its menu. ♪ / status text are an attributed title; the lyric line is
+//! an image so sweep + scroll move smooth instead of stepping per char.
+//! redraws capped around 30fps.
 
 use std::ffi::c_void;
 use std::ptr;
@@ -18,16 +16,15 @@ use crate::objc::{self, c_bool, class, msg, Id};
 use crate::sync::lock_or_recover;
 
 const FONT_SIZE: f64 = 13.0;
-/// Widest the lyric line may get before it scrolls.
+// line scrolls past this width
 const MAX_WIDTH: f64 = 220.0;
-/// Fraction of the window left of the sweep head while a long line scrolls.
+// where the sweep head sits while scrolling
 const HORIZONTAL_FOCUS: f64 = 0.62;
-/// Room above and below the glyphs so antialiasing is not clipped.
+// a bit of room top/bottom so glyph edges don't clip
 const VERTICAL_PADDING: f64 = 1.0;
-/// Minimum gap between redraws while the sweep is moving. Updating the status
-/// item is the expensive part, so the menu bar runs at ~30 fps.
+// status item updates are pricey, cap redraws around 30fps
 const REDRAW_INTERVAL: Duration = Duration::from_millis(33);
-/// RGBA8888 premultiplied: kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big.
+// rgba8888 premultiplied: kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big
 const BITMAP_INFO: u32 = 16385;
 
 const SYMBOL: &str = "♪";
@@ -75,15 +72,14 @@ struct TimeAnchor {
     captured_at: Instant,
 }
 
-/// Measured widths for one line, keyed by its text.
+// measured char widths for one line
 struct LineLayout {
     text: String,
-    /// Width of the first `i` chars.
+    // width of the first i chars
     prefix: Vec<f64>,
 }
 
-/// Rasterized full-line text, cached for the current appearance and line so
-/// frames only have to blit clipped slices instead of re-rasterizing glyphs.
+// full-line text pre-rendered to bitmaps; frames just blit clipped slices
 struct LineDraw {
     text: String,
     width: f64,
@@ -96,8 +92,7 @@ struct LineDraw {
 enum Shown {
     Symbol,
     Status(&'static str),
-    /// Geometry is stored in tenths of a point so tiny float noise does not
-    /// redraw a paused line.
+    // tenths of a point, so float noise doesn't redraw a paused line
     Line {
         text: String,
         width: i64,
@@ -111,7 +106,7 @@ struct MenubarLyrics {
     font: Id,
     attrs_bright: Id,
     attrs_dim: Id,
-    /// Whether the colors were built for the dark menu bar.
+    // colors were built for the dark menu bar
     dark: bool,
     line_height: f64,
     text_y: f64,
@@ -122,19 +117,19 @@ struct MenubarLyrics {
     presented: bool,
     layout: Option<LineLayout>,
     line_draw: Option<LineDraw>,
-    /// Reusable max-width bitmap for composing the visible slice each frame.
+    // reused max-width bitmap for building the visible slice
     window_ctx: CGContextRef,
     window_scale: f64,
     shown: Option<Shown>,
     last_draw: Option<Instant>,
 }
 
-// The AppKit pointers are only used on the main thread while `STATE` is held.
+// appkit pointers are main-thread only, kept under STATE
 unsafe impl Send for MenubarLyrics {}
 
 static STATE: Mutex<Option<MenubarLyrics>> = Mutex::new(None);
 
-/// Takes over the status item button as the lyric display.
+// take over the status item button as the lyric display
 pub(crate) fn install(button: Id) {
     if button.is_null() {
         return;
@@ -172,7 +167,7 @@ pub(crate) fn install(button: Id) {
     }
 }
 
-/// Whether the menu bar is one of the active lyric displays.
+// turn menu bar lyrics on/off
 pub(crate) fn set_enabled(enabled: bool) {
     redraw_now(|ui, now| {
         ui.enabled = enabled;
@@ -180,7 +175,7 @@ pub(crate) fn set_enabled(enabled: bool) {
     });
 }
 
-/// Updates whether the lyric display is expanded or collapsed to the icon.
+// expanded vs collapsed back to ♪
 pub(crate) fn set_presented(presented: bool) {
     redraw_now(|ui, now| {
         ui.presented = presented;
@@ -188,7 +183,7 @@ pub(crate) fn set_presented(presented: bool) {
     });
 }
 
-/// An empty track shows the `♪` icon.
+// empty track -> ♪
 pub(crate) fn set_now_playing(track: &Track) {
     redraw_now(|ui, now| {
         ui.has_track = !track.title.is_empty();
@@ -199,8 +194,7 @@ pub(crate) fn set_now_playing(track: &Track) {
     });
 }
 
-/// Starts a new playback-timing anchor. `observed_at` is when the reader
-/// thread received the frame and `transit` is how long it spent in transit.
+// new timing anchor. observed_at = when reader got the frame, transit = how long it took
 pub(crate) fn set_playback_timing(timing: PlaybackTiming, observed_at: Instant, transit: Duration) {
     let now = Instant::now();
     let captured_at = observed_at
@@ -218,7 +212,7 @@ pub(crate) fn set_playback_timing(timing: PlaybackTiming, observed_at: Instant, 
     });
 }
 
-/// Replaces the lyric state (loading, fetched lyrics, unavailable, ...).
+// loading / ready / instrumental / failed...
 pub(crate) fn set_lyrics_status(status: LyricsStatus) {
     redraw_now(|ui, now| {
         ui.status = status;
@@ -227,7 +221,7 @@ pub(crate) fn set_lyrics_status(status: LyricsStatus) {
     });
 }
 
-/// Advances the sweep while playback is running.
+// tick while playing
 pub(crate) fn refresh() {
     let mut guard = lock_or_recover(&STATE);
     let Some(ui) = guard.as_mut() else {
@@ -244,7 +238,7 @@ pub(crate) fn refresh() {
     unsafe { draw(ui, now) };
 }
 
-/// Whether 60 fps refresh ticks have work to do right now.
+// any work for the lyric timer?
 pub(crate) fn needs_animation() -> bool {
     let guard = lock_or_recover(&STATE);
     let Some(ui) = guard.as_ref() else {
@@ -379,8 +373,7 @@ unsafe fn draw_line(ui: &mut MenubarLyrics, text: &str, sweep: f64) {
     }
 }
 
-/// Rebuilds the color-carrying attribute dictionaries when the menu bar
-/// switches between light and dark appearance.
+// rebuild colors when menubar flips light/dark
 unsafe fn refresh_appearance(ui: &mut MenubarLyrics) {
     let dark = appearance_is_dark(ui.button);
     if !ui.attrs_bright.is_null() && ui.dark == dark {
@@ -418,7 +411,7 @@ unsafe fn refresh_appearance(ui: &mut MenubarLyrics) {
     ui.shown = None;
 }
 
-/// Whether the status button's effective appearance is a dark one.
+// is the status button in dark appearance?
 fn appearance_is_dark(button: Id) -> bool {
     let appearance: Id = msg!(Id, (), button, c"effectiveAppearance");
     if appearance.is_null() {
@@ -487,7 +480,7 @@ unsafe fn ensure_line_draw(ui: &mut MenubarLyrics, text: &str, width: f64) {
     });
 }
 
-/// Rasterizes one attributed line into a full-width bitmap at `scale`.
+// draw one attributed line into a bitmap
 unsafe fn render_text_image(
     text: Id,
     width: f64,
@@ -556,8 +549,7 @@ unsafe fn render_text_image(
     image
 }
 
-/// Composes the visible slice from the cached line bitmaps and sets it on the
-/// status button.
+// blit the visible slice onto the button and return whether it worked
 unsafe fn render_line_image(ui: &mut MenubarLyrics, geometry: &LineGeometry) -> bool {
     let scale = backing_scale(ui.button);
     let cg = ensure_window_context(ui, scale);
@@ -621,7 +613,7 @@ unsafe fn render_line_image(ui: &mut MenubarLyrics, geometry: &LineGeometry) -> 
     true
 }
 
-/// The reusable max-width window bitmap, recreated if the backing scale changes.
+// one bitmap reused every frame, redone if scale changes
 unsafe fn ensure_window_context(ui: &mut MenubarLyrics, scale: f64) -> CGContextRef {
     if !ui.window_ctx.is_null() && ui.window_scale == scale {
         return ui.window_ctx;
@@ -695,8 +687,7 @@ unsafe fn show_status(ui: &mut MenubarLyrics, text: &'static str) {
     ui.shown = Some(key);
 }
 
-/// Sets an attributed title with `bright` in the label color and `dim` in the
-/// secondary label color, clearing any lyric image first.
+// bright text in label colour, dim in secondary; clears any image first
 unsafe fn set_title(button: Id, bright_attrs: Id, bright: &str, dim_attrs: Id, dim: &str) {
     msg!((), (Id), button, c"setImage:", ptr::null_mut());
     let title = if bright.is_empty() {
@@ -787,9 +778,7 @@ unsafe fn measure_text(text: &str, attrs: Id) -> f64 {
     }
 }
 
-/// Window geometry for a line at `sweep_char`: how much of the line is visible
-/// (capped at `max_width`), how far it has scrolled left, and where the sweep
-/// head lands inside the window.
+// visible width, scroll offset, and sweep head x for a line at sweep_char
 fn window_geometry(prefix: &[f64], sweep_char: f64, max_width: f64) -> LineGeometry {
     let count = prefix.len().saturating_sub(1);
     if count == 0 || max_width <= 0.0 {
@@ -829,7 +818,7 @@ fn width_at(prefix: &[f64], position: f64) -> f64 {
 mod tests {
     use super::window_geometry;
 
-    /// Monospace-ish widths: every char is `width` points wide.
+    // pretend every char is `width` points wide
     fn prefix(count: usize, width: f64) -> Vec<f64> {
         (0..=count).map(|i| i as f64 * width).collect()
     }
@@ -853,10 +842,10 @@ mod tests {
 
     #[test]
     fn long_lines_scroll_with_the_sweep_head_near_the_focus_point() {
-        // 60 chars at 10pt each: 600pt total, 220pt window.
+        // 60 chars * 10pt = 600pt, window is 220pt
         let line = prefix(60, 10.0);
 
-        // Start of the line: window pinned at the left.
+        // head at start: pinned left
         let start = window_geometry(&line, 0.0, 220.0);
         assert_eq!(start.visible_width, 220.0);
         assert_eq!(start.scroll_x, 0.0);
@@ -865,12 +854,12 @@ mod tests {
         assert_eq!(early.scroll_x, 0.0);
         assert_eq!(early.bright_x, 100.0);
 
-        // Middle: head at 300pt, scroll = 300 - 0.62 * 220 = 163.6pt.
+        // middle: head at 300pt, scroll = 300 - 0.62*220 = 163.6
         let middle = window_geometry(&line, 30.0, 220.0);
         assert!((middle.scroll_x - 163.6).abs() < 1e-9);
         assert!((middle.bright_x - 136.4).abs() < 1e-9);
 
-        // End of the line: window pinned to the right edge.
+        // head at end: pinned right
         let end = window_geometry(&line, 60.0, 220.0);
         assert!((end.scroll_x - 380.0).abs() < 1e-9);
         assert_eq!(end.bright_x, 220.0);

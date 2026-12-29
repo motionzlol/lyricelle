@@ -212,11 +212,12 @@ The loader loads the dylib with `DynaLoader::dl_load_file`, installs the exporte
    resets the tracker only on a title/artist change after the first poll, so
    album or artwork enrichment does not move the playback clock and joining a
    song mid-way at launch keeps its legitimate timestamp. `reset_after_track_change`
-   remembers the old tuple and change time: if MediaRemote carries the old
-   track's timing (identical tuple or a timestamp from before the change)
+   remembers the ended track's tuple: if MediaRemote carries the old timing
+   (identical tuple, or a timestamp same/earlier than the ended track's)
    together with the new metadata, the tracker starts the new track at zero
    instead of anchoring on the stale tuple, which otherwise persisted until
-   the user paused. After any metadata frame write finishes, it computes timing
+   the user paused. comparing timestamps rather than change-detection time
+   means a poll that notices the switch late still keeps a fresh timestamp. After any metadata frame write finishes, it computes timing
    from the monotonic tracker, stamps the shared monotonic capture instant, and
    writes a timing frame on every poll.
 4. A second thread reads single-byte playback commands from stdin and calls

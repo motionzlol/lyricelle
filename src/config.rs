@@ -3,10 +3,10 @@
 pub(crate) const APP_NAME: &str = "lyricelle";
 pub(crate) const DEFAULT_IDLE_TEXT: &str = "Nothing playing";
 
-/// Where the lyrics are shown.
+/// where lyrics show
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DisplayChoice {
-    /// Touch Bar if the Mac has one, otherwise the menu bar.
+    // touch bar if the mac has one, else menu bar
     Auto,
     MenuBar,
     TouchBar,
@@ -38,8 +38,7 @@ impl DisplayChoice {
 pub(crate) struct Config {
     /// Text shown next to the placeholder cover when no music is playing.
     pub(crate) idle_text: String,
-    /// `None` when `--display` was not passed, so the last mode picked from the
-    /// menu bar (or `auto`) applies.
+    // None when --display wasn't passed: saved menu choice, else auto
     pub(crate) display: Option<DisplayChoice>,
 }
 

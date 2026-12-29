@@ -178,7 +178,7 @@ unsafe extern "C" fn check_for_updates(_this: Id, _cmd: objc::Sel, _sender: Id) 
     crate::update::spawn_manual_check();
 }
 
-/// Menu bar Display submenu action; the item tag picks the mode.
+// menu bar Display submenu item, tag picks the mode
 unsafe extern "C" fn select_display(_this: Id, _cmd: objc::Sel, sender: Id) {
     let tag: i64 = msg!(i64, (), sender, c"tag");
     let choice = match tag {

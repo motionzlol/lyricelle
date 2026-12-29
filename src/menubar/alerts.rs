@@ -1,4 +1,4 @@
-//! Update-check alerts shown from the menu bar item.
+//! update alerts from the menu bar item.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 

@@ -82,7 +82,7 @@ extern "C" {
     ) -> i32;
 }
 
-/// Whether this Mac has a Touch Bar display, without keeping the guard open.
+// probe touch bar support, drop the guard right away
 pub(super) fn is_available() -> bool {
     Backlight::open().is_some()
 }

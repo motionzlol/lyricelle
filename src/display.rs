@@ -1,10 +1,9 @@
-//! Routes now-playing, lyric, and playback state to the active displays.
+//! sends playback + lyric state to the displays that are on.
 //!
-//! The Touch Bar and the menu bar are both optional: `--display` (or the menu
-//! bar Display submenu) picks which one shows lyrics, and a missing Touch Bar
-//! (or one whose private API fails to load) falls back to the menu bar. Both
-//! outputs stay wired to the playback state; switching only shows or suspends
-//! them, so there is nothing to replay.
+//! touch bar and menu bar are both optional. --display or the Display submenu
+//! picks them; no touch bar (or a broken private api) falls back to the menu
+//! bar. both stay wired to state, switching just shows/suspends them so
+//! nothing needs replaying.
 
 use std::sync::Mutex;
 
@@ -18,7 +17,7 @@ use crate::sync::lock_or_recover;
 use crate::touchbar;
 
 struct Display {
-    /// Touch Bar views are installed; state keeps flowing while suspended.
+    // touch bar views exist, state keeps flowing while hidden
     touchbar: bool,
     touchbar_shown: bool,
     menubar: bool,
@@ -28,9 +27,7 @@ struct Display {
 
 static DISPLAY: Mutex<Option<Display>> = Mutex::new(None);
 
-/// `(touchbar, menubar)` outputs for a choice, given whether this Mac has a
-/// Touch Bar. A requested Touch Bar on a Mac without one falls back to the
-/// menu bar.
+// which outputs a choice maps to given touch bar support. no touch bar means menu bar.
 fn resolve(choice: DisplayChoice, has_touchbar: bool) -> (bool, bool) {
     let (touchbar, menubar) = match choice {
         DisplayChoice::Auto => (has_touchbar, !has_touchbar),
@@ -53,7 +50,7 @@ fn effective_choice(touchbar_shown: bool, menubar: bool) -> DisplayChoice {
     }
 }
 
-/// `(touchbar_installed, touchbar_shown, menubar_active)`.
+// (touchbar installed, touchbar shown, menubar active)
 fn flags() -> (bool, bool, bool) {
     lock_or_recover(&DISPLAY)
         .as_ref()
@@ -61,7 +58,7 @@ fn flags() -> (bool, bool, bool) {
         .unwrap_or((false, false, false))
 }
 
-/// Sets up the chosen displays on launch.
+// set up displays at launch
 pub(crate) fn start(choice: DisplayChoice, delegate: Id, idle_text: &str, status_button: Id) {
     let has_touchbar = touchbar::available();
     let (want_touchbar, mut want_menubar) = resolve(choice, has_touchbar);
@@ -69,8 +66,8 @@ pub(crate) fn start(choice: DisplayChoice, delegate: Id, idle_text: &str, status
         eprintln!("{APP_NAME}: no Touch Bar found; showing lyrics in the menu bar");
     }
 
-    // Install the Touch Bar whenever this Mac has one so the Display menu can
-    // switch to it instantly; it stays suspended when the menu bar mode is on.
+    // install the touch bar whenever there is one so the menu can switch to
+    // it instantly; suspend it while menu bar mode is on
     let mut installed = false;
     if has_touchbar {
         match touchbar::install(delegate, idle_text) {
@@ -115,8 +112,7 @@ pub(crate) fn start(choice: DisplayChoice, delegate: Id, idle_text: &str, status
     }
 }
 
-/// Switches the active outputs from the menu bar Display submenu and saves
-/// the choice for the next launch.
+// menu bar Display submenu action: flip outputs live + save the choice
 pub(crate) fn select(choice: DisplayChoice) {
     let (installed, presented) = {
         let guard = lock_or_recover(&DISPLAY);
@@ -152,7 +148,7 @@ pub(crate) fn select(choice: DisplayChoice) {
     settings::save_display(effective);
 }
 
-/// Applies new now-playing frames and lyric results on the main-loop tick.
+// pump now-playing frames + lyric results on the main loop tick
 pub(crate) fn tick() {
     let update = now_playing::take_update();
     if let Some(sample) = update.timing {
@@ -209,7 +205,7 @@ fn touchbar_installed() -> bool {
     flags().0
 }
 
-/// Shows the bar (first launch, strip button, app reopen, or `SIGUSR1`).
+// show the bar (launch, strip button, reopen, SIGUSR1)
 pub(crate) fn present() {
     let (touchbar_on, menubar_on) = set_presented(true);
     if touchbar_on {
@@ -220,8 +216,7 @@ pub(crate) fn present() {
     }
 }
 
-/// Hides the bar or, in the menu bar, collapses the lyric line back to `♪`
-/// (close button or `SIGUSR2`).
+// hide the bar (or fold menu bar line back to ♪): close button or SIGUSR2
 pub(crate) fn minimize() {
     let (touchbar_on, menubar_on) = set_presented(false);
     if touchbar_on {
@@ -241,7 +236,7 @@ fn set_presented(presented: bool) -> (bool, bool) {
     (display.touchbar_shown, display.menubar)
 }
 
-/// Advances the sweep at 60 fps on whichever displays are active.
+// advance the sweep on active displays
 pub(crate) fn refresh_lyrics() {
     let (_installed, touchbar_shown, menubar_on) = flags();
     if touchbar_shown {
@@ -252,14 +247,14 @@ pub(crate) fn refresh_lyrics() {
     }
 }
 
-/// Whether the 60 fps lyric timer has work to do right now.
+// anything for the lyric timer to do?
 pub(crate) fn needs_lyric_animation() -> bool {
     let (_installed, touchbar_shown, menubar_on) = flags();
     (touchbar_shown && touchbar::needs_lyric_animation())
         || (menubar_on && menubar::lyrics::needs_animation())
 }
 
-/// Tears down the displays on quit. Idempotent.
+// tear down displays on quit, safe to call twice
 pub(crate) fn shutdown() {
     touchbar::dismiss();
     lock_or_recover(&DISPLAY).take();

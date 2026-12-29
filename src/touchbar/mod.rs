@@ -190,7 +190,7 @@ pub(crate) fn needs_lyric_animation() -> bool {
     lyrics::needs_animation(playing && elapsed.is_some())
 }
 
-/// Whether this Mac has a Touch Bar display.
+// quick probe: does this mac have a touch bar
 pub(crate) fn available() -> bool {
     backlight::is_available()
 }
@@ -377,9 +377,7 @@ pub(crate) fn minimize() {
     }
 }
 
-/// Hides the bar and its Control Strip button while keeping the views around,
-/// so the display can switch away from the Touch Bar and back without
-/// rebuilding it.
+// hide bar + control strip item but keep views, so switching back doesn't rebuild
 pub(crate) fn suspend() {
     let was_presented = PRESENTED.swap(false, Ordering::Relaxed);
     update_awake();

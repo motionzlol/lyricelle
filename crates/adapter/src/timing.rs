@@ -71,16 +71,11 @@ pub(super) struct Timing {
     pub(super) rate: f64,
 }
 
-/// How far before a track change was noticed a fresh timestamp may sit.
-/// MediaRemote updates can land a poll later than the actual track switch.
-const TRACK_CHANGE_SLACK_SECONDS: f64 = 1.5;
-/// An unchanged tuple's anchor is nudged toward the wall-clock value when it
-/// is off by more than this, so a small anchor error does not stick for the
-/// rest of the track.
+// anchor off by more than this vs the tuple's wall clock -> nudge it
 const DRIFT_CORRECTION_THRESHOLD: f64 = 0.1;
-/// Bigger differences are treated as wall-clock steps, not anchor errors.
+// bigger drift than this is a wall clock jump, don't touch the anchor
 const DRIFT_CORRECTION_LIMIT: f64 = 3.0;
-/// A timestamp that would put the track this far past its duration is stale.
+// timestamp pushing us this far past track length is bogus
 const STALE_TIMESTAMP_OVERFLOW_SECONDS: f64 = 2.0;
 
 #[derive(Clone, Copy, Debug)]
@@ -90,12 +85,10 @@ struct Anchor {
     sampled_at: Instant,
 }
 
-/// Remembers the old track's tuple and the time the change was noticed so
-/// stale timing carried over from the previous track is not trusted.
+// tuple from the track that just ended, kept until a fresh one shows up
 #[derive(Clone, Copy, Debug)]
 struct TrackChangeGuard {
-    changed_unix: Option<f64>,
-    previous_raw: Option<RawTiming>,
+    previous_raw: RawTiming,
 }
 
 /// Keeps one trajectory for an unchanged MediaRemote timing tuple and
@@ -112,22 +105,16 @@ impl TimingTracker {
         Self::default()
     }
 
-    /// Clears the anchor when the track changes.
+    // skip happened: forget the anchor, remember the tuple that was playing
     pub(super) fn reset_after_track_change(&mut self) {
         self.anchor = None;
-        self.reset_guard = Some(TrackChangeGuard {
-            changed_unix: None,
-            previous_raw: self.last_raw,
-        });
+        self.reset_guard = self
+            .last_raw
+            .map(|previous_raw| TrackChangeGuard { previous_raw });
     }
 
     pub(super) fn observe(&mut self, observation: TimingObservation, now: Instant) -> Timing {
         let raw = observation.raw;
-        if let Some(guard) = self.reset_guard.as_mut() {
-            if guard.changed_unix.is_none() {
-                guard.changed_unix = observation.sampled_unix;
-            }
-        }
         let anchor = match self.anchor {
             Some(mut anchor) if anchor.raw.same_identity(&raw) => {
                 // Duration can arrive or change without moving the clock.
@@ -142,6 +129,7 @@ impl TimingTracker {
                             .saturating_duration_since(anchor.sampled_at)
                             .as_secs_f64();
                         let anchored = anchor.elapsed_at_sample + anchor.raw.rate * age;
+                        // small anchor error -> slide it back to wall clock
                         let drift = expected - anchored;
                         if drift.is_finite()
                             && drift.abs() > DRIFT_CORRECTION_THRESHOLD
@@ -156,38 +144,33 @@ impl TimingTracker {
                 anchor
             }
             _ => {
-                let (stale_raw, stale_timestamp) = self
-                    .reset_guard
-                    .as_ref()
-                    .map(|guard| {
-                        let stale_raw = guard
-                            .previous_raw
-                            .is_some_and(|previous| previous.same_identity(&raw));
-                        let stale_timestamp = match (guard.changed_unix, raw.timestamp) {
-                            (Some(changed), Some(timestamp)) => {
-                                timestamp + TRACK_CHANGE_SLACK_SECONDS < changed
-                            }
+                // a fresh timestamp after a skip is later than the ended
+                // track's, so same or earlier means stale, even if we noticed late
+                let (stale_raw, stale_timestamp) = match self.reset_guard.as_ref() {
+                    Some(guard) => {
+                        let previous = guard.previous_raw;
+                        let stale_raw = previous.same_identity(&raw);
+                        let stale_timestamp = match (previous.timestamp, raw.timestamp) {
+                            (Some(previous), Some(timestamp)) => timestamp <= previous,
                             _ => false,
                         };
                         (stale_raw, stale_timestamp)
-                    })
-                    .unwrap_or((false, false));
+                    }
+                    None => (false, false),
+                };
                 let elapsed_at_sample = if stale_raw {
-                    // New metadata arrived before MediaRemote updated its
-                    // timing; the old track's tuple would hold a bogus anchor
-                    // until the user paused, so start the new track from zero.
+                    // new song metadata came in before mediaremote updated
+                    // timing; start at 0 instead of anchoring on the old tuple
                     0.0
                 } else if stale_timestamp {
-                    // The elapsed value belongs to the new track but the
-                    // timestamp is left over from before the change.
+                    // elapsed is the new song's but the timestamp is carried over
                     raw.elapsed
                 } else {
                     match (observation.sampled_unix, raw.timestamp) {
                         (Some(sampled_unix), Some(timestamp)) => {
                             let computed = raw.elapsed + (sampled_unix - timestamp) * raw.rate;
-                            // A first timestamp from before the current session
-                            // can overshoot the track length; keep the elapsed
-                            // value MediaRemote gave instead.
+                            // stale timestamp from an earlier session can shoot
+                            // past the track end, trust the elapsed value instead
                             if raw.duration > 0.0
                                 && computed > raw.duration + STALE_TIMESTAMP_OVERFLOW_SECONDS
                             {
@@ -552,7 +535,7 @@ mod tests {
         let timing = observe(&mut tracker, old, start, Some(1005.0), start);
         assert_eq!(timing.elapsed, 47.0);
 
-        // Skip: metadata changes but MediaRemote still reports the old tuple.
+        // skip: metadata changed, mediaremote still on old tuple
         let skipped = start + Duration::from_millis(100);
         tracker.reset_after_track_change();
         let timing = observe(&mut tracker, old, skipped, Some(1005.1), skipped);
@@ -571,7 +554,7 @@ mod tests {
         observe(&mut tracker, old, start, Some(1005.0), start);
 
         tracker.reset_after_track_change();
-        // New elapsed (0) but timestamp is still the old track's.
+        // elapsed 0 but timestamp still from the last song
         let carried = raw(0.0, 220.0, 1.0, Some(1000.0));
         let timing = observe(
             &mut tracker,
@@ -591,7 +574,7 @@ mod tests {
     fn startup_trusts_a_legitimate_old_timestamp_mid_song() {
         let start = Instant::now();
         let mut tracker = TimingTracker::new();
-        // Track started 60 s ago out of a 300 s duration.
+        // mid-song: track started 60s ago, 300s long
         let timing = observe(
             &mut tracker,
             raw(0.0, 300.0, 1.0, Some(900.0)),
@@ -606,7 +589,7 @@ mod tests {
     fn startup_ignores_a_timestamp_that_overshoots_the_track() {
         let start = Instant::now();
         let mut tracker = TimingTracker::new();
-        // Timestamp is 300 s old but the track is only 100 s long.
+        // stale ts 300s old but track is only 100s
         let timing = observe(
             &mut tracker,
             raw(0.0, 100.0, 1.0, Some(1000.0)),
@@ -634,7 +617,7 @@ mod tests {
         let tuple = raw(10.0, 200.0, 1.0, Some(1000.0));
         observe(&mut tracker, tuple, start, Some(1005.0), start);
 
-        // Wall clock says 16.5 while the anchor extrapolates 15.5.
+        // wall clock says 16.5, anchor says 15.5
         let later = start + Duration::from_millis(500);
         let timing = observe(&mut tracker, tuple, later, Some(1006.5), later);
         assert!((timing.elapsed - 16.5).abs() < 1e-9);
@@ -642,6 +625,21 @@ mod tests {
         let after = later + Duration::from_millis(500);
         let timing = observe(&mut tracker, tuple, after, Some(1007.0), after);
         assert!((timing.elapsed - 17.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn delayed_track_change_detection_keeps_a_fresh_timestamp() {
+        let start = Instant::now();
+        let mut tracker = TimingTracker::new();
+        let old = raw(12.0, 200.0, 1.0, Some(1000.0));
+        observe(&mut tracker, old, start, Some(1005.0), start);
+
+        // skip happened at 1500 but the poll only noticed 2.5s later
+        tracker.reset_after_track_change();
+        let fresh = raw(0.0, 220.0, 1.0, Some(1500.0));
+        let detected = start + Duration::from_millis(2500);
+        let timing = observe(&mut tracker, fresh, detected, Some(1502.5), detected);
+        assert!((timing.elapsed - 2.5).abs() < 1e-9);
     }
 
     #[test]

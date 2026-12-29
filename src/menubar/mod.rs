@@ -1,8 +1,4 @@
-//! Menu bar status item, lyrics renderer, and update alert UI.
-//!
-//! App-level AppKit chrome outside the Touch Bar: the `♪` status item (Show,
-//! Check for Updates…, Quit) whose button doubles as the lyric display on Macs
-//! without a Touch Bar, and the alert used to surface update-check results.
+//! menu bar status item, lyric display and update alerts.
 
 mod alerts;
 pub(crate) mod lyrics;
@@ -27,7 +23,7 @@ const MENU_TOUCHBAR: &str = "Touch Bar";
 const MENU_BOTH: &str = "Both";
 const MENU_QUIT: &str = "Quit Lyricelle";
 
-/// Menu item tags for the Display submenu; the index is the tag.
+// display submenu tags, also the item index
 const TAG_MENUBAR: i64 = 0;
 const TAG_TOUCHBAR: i64 = 1;
 const TAG_BOTH: i64 = 2;
@@ -38,9 +34,8 @@ static DISPLAY_ITEMS: [AtomicPtr<objc::ObjcObject>; 3] = [
     AtomicPtr::new(ptr::null_mut()),
 ];
 
-/// Adds a menu bar status item whose menu actions target `target` (the app
-/// delegate, which implements `showBar:`, `checkForUpdates:`, and `quitApp:`).
-/// Returns the status button, or null if the item could not be created.
+// add the ♪ status item + menu. actions go to the app delegate. returns the
+// button (null if it failed).
 pub(crate) unsafe fn install_status_item(target: Id) -> Id {
     let bar = msg!(Id, (), class(c"NSStatusBar"), c"systemStatusBar");
     if bar.is_null() {
@@ -82,14 +77,13 @@ pub(crate) unsafe fn install_status_item(target: Id) -> Id {
     button
 }
 
-/// Adds the Display submenu with the three mode items; the delegate's
-/// `selectDisplay:` action reads the item tag to pick one.
+// Display submenu; selectDisplay: reads the item tag to pick the mode
 unsafe fn add_display_submenu(menu: Id, target: Id) {
     let submenu = msg!(Id, (), msg!(Id, (), class(c"NSMenu"), c"alloc"), c"init");
     if submenu.is_null() {
         return;
     }
-    // Auto-enabling overrides setEnabled: on the display items.
+    // NSMenu auto-enables items by default, which overrides setEnabled:
     msg!(
         (),
         (objc::Bool),
@@ -132,8 +126,7 @@ unsafe fn add_display_submenu(menu: Id, target: Id) {
     msg!((), (), submenu, c"release");
 }
 
-/// Updates the Display submenu checkmarks and disables the Touch Bar choices
-/// when this Mac has no usable Touch Bar.
+// tick the active mode, gray out touch bar options when there's no bar
 pub(crate) fn set_display_menu_state(choice: DisplayChoice, has_touchbar: bool) {
     let selected = match choice {
         DisplayChoice::Auto => {

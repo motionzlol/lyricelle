@@ -1,7 +1,5 @@
-//! Tiny settings file for the display mode picked from the menu bar.
-//!
-//! Stored as plain `key=value` lines under
-//! `~/Library/Application Support/lyricelle/settings`.
+//! tiny settings file for the display mode picked in the menu bar.
+//! plain key=value lines in ~/Library/Application Support/lyricelle/settings
 
 use std::fs;
 use std::path::PathBuf;
@@ -18,7 +16,7 @@ fn settings_path() -> Option<PathBuf> {
     )
 }
 
-/// Saved display choice, or `None` if nothing usable is on disk.
+// saved choice, None if missing/garbage
 pub(crate) fn load_display() -> Option<DisplayChoice> {
     let text = fs::read_to_string(settings_path()?).ok()?;
     parse_display(&text)

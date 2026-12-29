@@ -50,8 +50,7 @@ use snapshot::Snapshot;
 use timing::{monotonic_ns, TimingTracker};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
-/// Faster poll spacing for a short window after a playback command so the
-/// new track or play state is picked up promptly.
+// poll faster for a bit after a command so the player can catch up
 const SETTLE_INTERVAL: Duration = Duration::from_millis(100);
 const SETTLE_WINDOW: Duration = Duration::from_millis(1200);
 
@@ -96,14 +95,13 @@ pub unsafe extern "C" fn lyricelle_adapter_stream() {
     let stdout = io::stdout();
     let mut last_metadata: Option<Snapshot> = None;
     let mut tracker = TimingTracker::new();
-    // Start in the fast-poll window so the first state shows up promptly.
+    // start in the fast window so first state shows up quick
     let mut settle_until: Option<Instant> = Some(Instant::now() + SETTLE_WINDOW);
 
     loop {
         let Some(snapshot) = query_snapshot(inbox) else {
-            // A slow reply timed out; keep the previous snapshot rather than
-            // emitting an empty track that clears playback and lyrics, and
-            // retry quickly instead of adding a full poll interval of silence.
+            // timeout: keep last snapshot (don't emit an empty track) and
+            // retry quick instead of sitting out the full poll gap.
             settle_until = Some(Instant::now() + SETTLE_WINDOW);
             wait_for_next_poll(&wake_rx, &mut settle_until);
             continue;
@@ -111,8 +109,7 @@ pub unsafe extern "C" fn lyricelle_adapter_stream() {
         let metadata_changed = last_metadata
             .as_ref()
             .is_none_or(|previous| previous.metadata_differs(&snapshot));
-        // The first poll is not a track change: it may be joining a song
-        // mid-way with a legitimately old timestamp.
+        // first poll isn't a track change, could be joining mid-song
         let track_changed = last_metadata
             .as_ref()
             .is_some_and(|previous| previous.track_differs(&snapshot));
@@ -141,9 +138,7 @@ pub unsafe extern "C" fn lyricelle_adapter_stream() {
     }
 }
 
-/// Sleeps until the next poll, or returns early when a playback command
-/// arrives. A command also starts a short stretch of faster polls so the
-/// player has time to publish the new track's timing.
+// sleep till next poll, wake early on a playback command (also starts the fast window).
 fn wait_for_next_poll(wake: &Receiver<()>, settle_until: &mut Option<Instant>) {
     let timeout = next_timeout(Instant::now(), settle_until);
     match wake.recv_timeout(timeout) {
@@ -157,7 +152,7 @@ fn wait_for_next_poll(wake: &Receiver<()>, settle_until: &mut Option<Instant>) {
             return;
         }
     }
-    // Commands queued while we were querying: poll right away.
+    // command arrived while querying -> poll right away
     if wake.try_recv().is_ok() {
         *settle_until = Some(Instant::now() + SETTLE_WINDOW);
     }
