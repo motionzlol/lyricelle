@@ -96,21 +96,26 @@ pub unsafe extern "C" fn lyricelle_adapter_stream() {
     let stdout = io::stdout();
     let mut last_metadata: Option<Snapshot> = None;
     let mut tracker = TimingTracker::new();
-    let mut settle_until: Option<Instant> = None;
+    // Start in the fast-poll window so the first state shows up promptly.
+    let mut settle_until: Option<Instant> = Some(Instant::now() + SETTLE_WINDOW);
 
     loop {
         let Some(snapshot) = query_snapshot(inbox) else {
             // A slow reply timed out; keep the previous snapshot rather than
-            // emitting an empty track that clears playback and lyrics.
-            std::thread::sleep(POLL_INTERVAL);
+            // emitting an empty track that clears playback and lyrics, and
+            // retry quickly instead of adding a full poll interval of silence.
+            settle_until = Some(Instant::now() + SETTLE_WINDOW);
+            wait_for_next_poll(&wake_rx, &mut settle_until);
             continue;
         };
         let metadata_changed = last_metadata
             .as_ref()
             .is_none_or(|previous| previous.metadata_differs(&snapshot));
+        // The first poll is not a track change: it may be joining a song
+        // mid-way with a legitimately old timestamp.
         let track_changed = last_metadata
             .as_ref()
-            .is_none_or(|previous| previous.track_differs(&snapshot));
+            .is_some_and(|previous| previous.track_differs(&snapshot));
         if track_changed {
             tracker.reset_after_track_change();
         }

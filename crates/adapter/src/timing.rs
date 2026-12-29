@@ -80,6 +80,8 @@ const TRACK_CHANGE_SLACK_SECONDS: f64 = 1.5;
 const DRIFT_CORRECTION_THRESHOLD: f64 = 0.1;
 /// Bigger differences are treated as wall-clock steps, not anchor errors.
 const DRIFT_CORRECTION_LIMIT: f64 = 3.0;
+/// A timestamp that would put the track this far past its duration is stale.
+const STALE_TIMESTAMP_OVERFLOW_SECONDS: f64 = 2.0;
 
 #[derive(Clone, Copy, Debug)]
 struct Anchor {
@@ -182,7 +184,17 @@ impl TimingTracker {
                 } else {
                     match (observation.sampled_unix, raw.timestamp) {
                         (Some(sampled_unix), Some(timestamp)) => {
-                            raw.elapsed + (sampled_unix - timestamp) * raw.rate
+                            let computed = raw.elapsed + (sampled_unix - timestamp) * raw.rate;
+                            // A first timestamp from before the current session
+                            // can overshoot the track length; keep the elapsed
+                            // value MediaRemote gave instead.
+                            if raw.duration > 0.0
+                                && computed > raw.duration + STALE_TIMESTAMP_OVERFLOW_SECONDS
+                            {
+                                raw.elapsed
+                            } else {
+                                computed
+                            }
                         }
                         _ => raw.elapsed,
                     }
@@ -572,6 +584,46 @@ mod tests {
 
         let later = start + Duration::from_millis(600);
         let timing = observe(&mut tracker, carried, later, Some(1005.6), later);
+        assert!((timing.elapsed - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn startup_trusts_a_legitimate_old_timestamp_mid_song() {
+        let start = Instant::now();
+        let mut tracker = TimingTracker::new();
+        // Track started 60 s ago out of a 300 s duration.
+        let timing = observe(
+            &mut tracker,
+            raw(0.0, 300.0, 1.0, Some(900.0)),
+            start,
+            Some(960.0),
+            start,
+        );
+        assert!((timing.elapsed - 60.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn startup_ignores_a_timestamp_that_overshoots_the_track() {
+        let start = Instant::now();
+        let mut tracker = TimingTracker::new();
+        // Timestamp is 300 s old but the track is only 100 s long.
+        let timing = observe(
+            &mut tracker,
+            raw(0.0, 100.0, 1.0, Some(1000.0)),
+            start,
+            Some(1300.0),
+            start,
+        );
+        assert_eq!(timing.elapsed, 0.0);
+
+        let later = start + Duration::from_millis(500);
+        let timing = observe(
+            &mut tracker,
+            raw(0.0, 100.0, 1.0, Some(1000.0)),
+            later,
+            Some(1300.5),
+            later,
+        );
         assert!((timing.elapsed - 0.5).abs() < 1e-9);
     }
 

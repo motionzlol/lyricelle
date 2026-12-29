@@ -190,23 +190,28 @@ The loader loads the dylib with `DynaLoader::dl_load_file`, installs the exporte
    condition-variable mailbox. `deliver` accepts only the active generation, so
    a slow callback from a query that already timed out is discarded rather than
    resolved against a later query, and waits up to 2 s. On timeout the stream
-   loop keeps its previous snapshot and retries on the next 500 ms poll instead
-   of emitting an empty track. Timing fields are read first and stamped with
+   loop keeps its previous snapshot instead of emitting an empty track and
+   retries quickly inside the 100 ms settle window rather than adding a full
+   500 ms poll interval. The stream starts inside that fast-poll window too so
+   the first state arrives promptly. Timing fields are read first and stamped with
    the shared monotonic clock (`CLOCK_UPTIME_RAW`) and wall clock before the
    artwork copy. `TimingTracker` anchors a new
    `(elapsed, rate, timestamp)` tuple from
    `kMRMediaRemoteNowPlayingInfoTimestamp` (MediaRemote otherwise keeps
    returning the track-start position for the whole song) and advances an
    unchanged tuple monotonically, so wall-clock steps and missing timestamps do
-   not disturb steady playback. While a tuple is unchanged, the anchored
+   not disturb steady playback. A computed elapsed that overshoots the track
+   duration by more than 2 s marks the timestamp as stale and falls back to
+   MediaRemote's elapsed value. While a tuple is unchanged, the anchored
    elapsed is compared with the wall-clock value from the tuple: small
    differences (0.1–3 s) nudge the anchor so a small error does not stick for
    the rest of the track, while larger jumps are treated as wall-clock steps
    and ignored.
 3. Compares metadata (title/artist/album/artwork) and track identity
    (title/artist). It writes a metadata frame only when metadata changes and
-   resets the tracker only on a title/artist change, so album or artwork
-   enrichment does not move the playback clock. `reset_after_track_change`
+   resets the tracker only on a title/artist change after the first poll, so
+   album or artwork enrichment does not move the playback clock and joining a
+   song mid-way at launch keeps its legitimate timestamp. `reset_after_track_change`
    remembers the old tuple and change time: if MediaRemote carries the old
    track's timing (identical tuple or a timestamp from before the change)
    together with the new metadata, the tracker starts the new track at zero
