@@ -49,7 +49,7 @@ pub(super) fn finalize(raw: Vec<RawLine>, word_synced_hint: bool) -> Result<Lyri
             .map(|line| line.start)
             .filter(|next| *next > start);
         let fallback = next_start.unwrap_or(start + 2.5);
-        resolve_end(&mut cleaned[index], fallback);
+        resolve_end(&mut cleaned[index], fallback, next_start);
     }
 
     for line in &mut cleaned {
@@ -61,7 +61,7 @@ pub(super) fn finalize(raw: Vec<RawLine>, word_synced_hint: bool) -> Result<Lyri
             } else {
                 bg.start + 2.5
             };
-            resolve_end(bg, fallback);
+            resolve_end(bg, fallback, None);
         }
     }
 
@@ -134,7 +134,7 @@ fn prepare_raw_line(line: &mut RawLine) {
 
 /// Resolves a line's own end. Only its own words can close it; the next line
 /// start or an explicit lead end is the fallback.
-fn resolve_end(line: &mut RawLine, fallback_end: f64) {
+fn resolve_end(line: &mut RawLine, fallback_end: f64, next_start: Option<f64>) {
     let start = line.start;
     let explicit = line.end.filter(|end| end.is_finite() && *end > start);
     // Only the final word's own end can close the line. Falling back to an
@@ -144,8 +144,35 @@ fn resolve_end(line: &mut RawLine, fallback_end: f64) {
         .last()
         .and_then(|word| word.end)
         .filter(|end| *end > start);
-    line.end = Some(explicit.or(last_word_end).unwrap_or(fallback_end));
+    // a word-timed line without a closing tag gets a short tail instead of
+    // stretching to the next line, so the next line still gets its lead-in
+    let missing_word_end = line.word_level.then(|| {
+        let word_start = line
+            .words
+            .last()
+            .and_then(|word| word.start)
+            .unwrap_or(start);
+        let tail = previous_word_duration(line).unwrap_or(DEFAULT_WORD_TAIL_SECONDS);
+        let end = word_start + tail;
+        next_start.map_or(end, |next| end.min(next))
+    });
+    line.end = Some(
+        explicit
+            .or(last_word_end)
+            .or(missing_word_end)
+            .unwrap_or(fallback_end),
+    );
 }
+
+fn previous_word_duration(line: &RawLine) -> Option<f64> {
+    let previous = line.words.len().checked_sub(2)?;
+    let word = line.words.get(previous)?;
+    let start = word.start?;
+    let end = word.end?;
+    (end.is_finite() && start.is_finite() && end > start).then_some(end - start)
+}
+
+const DEFAULT_WORD_TAIL_SECONDS: f64 = 0.5;
 
 /// Builds one backing lane from all attached backing phrases, in time order.
 fn build_backing(mut raws: Vec<RawLine>) -> Option<BackingVocal> {

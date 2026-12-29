@@ -4,6 +4,7 @@ use super::{finalize, RawLine, RawWord};
 use crate::lyrics::Lyrics;
 
 pub(crate) fn parse_lrc(text: &str) -> Result<Lyrics, String> {
+    let offset = parse_offset(text);
     let mut raw = Vec::new();
     for physical in text.lines() {
         let line = physical.trim_end_matches('\r');
@@ -50,7 +51,56 @@ pub(crate) fn parse_lrc(text: &str) -> Result<Lyrics, String> {
             });
         }
     }
+    if offset != 0.0 {
+        apply_offset(&mut raw, offset);
+    }
     finalize(raw, false)
+}
+
+// [offset:ms] shifts every timestamp; positive means lyrics show sooner
+fn parse_offset(text: &str) -> f64 {
+    let mut offset_ms = 0.0;
+    for physical in text.lines() {
+        let line = physical.trim_end_matches('\r').trim_start();
+        let mut rest = line;
+        while let Some(after_open) = rest.strip_prefix('[') {
+            let Some(close) = after_open.find(']') else {
+                break;
+            };
+            let tag = &after_open[..close];
+            let is_offset = tag
+                .get(..7)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("offset:"));
+            if is_offset {
+                if let Some(value) = tag
+                    .get(7..)
+                    .and_then(|value| value.trim().parse::<f64>().ok())
+                    .filter(|value| value.is_finite())
+                {
+                    offset_ms = value;
+                }
+            }
+            rest = &after_open[close + 1..];
+        }
+    }
+    offset_ms / 1000.0
+}
+
+fn apply_offset(lines: &mut [RawLine], offset: f64) {
+    for line in lines {
+        line.start = (line.start - offset).max(0.0);
+        if let Some(end) = line.end.as_mut() {
+            *end = (*end - offset).max(0.0);
+        }
+        for word in &mut line.words {
+            if let Some(start) = word.start.as_mut() {
+                *start = (*start - offset).max(0.0);
+            }
+            if let Some(end) = word.end.as_mut() {
+                *end = (*end - offset).max(0.0);
+            }
+        }
+    }
 }
 
 struct LrcWord {
@@ -170,19 +220,19 @@ mod tests {
     }
 
     #[test]
-    fn final_word_uses_the_next_line_or_a_short_tail_when_no_end_tag_exists() {
+    fn final_word_without_an_end_tag_gets_a_short_tail() {
         let lrc = "[00:10.00]<00:10.00>Hello <00:10.50>world\n[00:20.00]Next\n";
         let lyrics = parse_lrc(lrc).unwrap();
         let first = &lyrics.lines[0];
         assert_eq!(first.text, "Hello world");
         assert_eq!(first.words[1].start, 10.5);
-        assert_eq!(first.words[1].end, 20.0);
-        assert_eq!(first.end, 20.0);
+        assert_eq!(first.words[1].end, 11.0);
+        assert_eq!(first.end, 11.0);
 
         let single = parse_lrc("[00:10.00]<00:10.00>Hello <00:10.50>world\n").unwrap();
         let line = &single.lines[0];
-        assert_eq!(line.words[1].end, 12.5);
-        assert_eq!(line.end, 12.5);
+        assert_eq!(line.words[1].end, 11.0);
+        assert_eq!(line.end, 11.0);
     }
 
     #[test]
@@ -245,6 +295,30 @@ mod tests {
         let backing = line.backing.as_ref().expect("backing vocal lane");
         assert_eq!(backing.text, "[ooh yeah]");
         assert_eq!(backing.words.len(), 3);
+    }
+
+    #[test]
+    fn positive_offset_moves_lines_and_words_earlier() {
+        let lrc =
+            "[offset:500]\n[00:10.00]<00:10.00>Hello <00:10.50>world <00:11.20>\n[00:12.00]Again\n";
+        let lyrics = parse_lrc(lrc).unwrap();
+        let first = &lyrics.lines[0];
+        assert_eq!(first.start, 9.5);
+        assert_eq!(first.end, 10.7);
+        assert_eq!(first.words[0].start, 9.5);
+        assert_eq!(first.words[0].end, 10.0);
+        assert_eq!(first.words[1].start, 10.0);
+        assert_eq!(first.words[1].end, 10.7);
+        assert_eq!(lyrics.lines[1].start, 11.5);
+    }
+
+    #[test]
+    fn negative_offset_moves_lyrics_later() {
+        let lrc = "[offset:-250]\n[00:10.00]Hello\n[00:12.00]Bye\n";
+        let lyrics = parse_lrc(lrc).unwrap();
+        assert_eq!(lyrics.lines[0].start, 10.25);
+        assert_eq!(lyrics.lines[0].end, 12.25);
+        assert_eq!(lyrics.lines[1].start, 12.25);
     }
 
     #[test]
