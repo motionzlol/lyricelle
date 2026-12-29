@@ -190,6 +190,11 @@ pub(crate) fn needs_lyric_animation() -> bool {
     lyrics::needs_animation(playing && elapsed.is_some())
 }
 
+/// Whether this Mac has a Touch Bar display.
+pub(crate) fn available() -> bool {
+    backlight::is_available()
+}
+
 /// Builds and registers the Touch Bar UI.
 ///
 /// `delegate` must implement `-showBar:`, `-closeBar:`, `-mediaPan:`, and

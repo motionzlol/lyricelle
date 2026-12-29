@@ -25,13 +25,14 @@ Tap to play or pause, swipe right for the next track, or swipe left to go back. 
 | **Word-by-word sweep** | Each word lights up as it's sung, and background vocals in parentheses get their own lane and sweep. |
 | **Long lines scroll** | The line slides sideways so the sweep stays in view instead of shrinking the text. |
 | **Instrumental breaks** | Intros, interludes, and outros become three slowly filling dots. |
+| **Menu bar fallback** | On a Mac without a Touch Bar the current line shows in the menu bar, or pick where it goes with `--display menubar|touchbar|both`. |
 | **Any Now Playing app** | Works with Spotify, Apple Music, and anything else that reports to macOS Now Playing. |
 | **Keeps the bar awake** | Keeps the Touch Bar lit while a song plays and the bar is open, and lets it sleep when you pause, collapse, or quit. |
 | **Offline replays** | Lyrics that have been found are cached on disk, so songs you've played before work without a connection. |
 
 ## Install
 
-You need a Touch Bar MacBook running macOS 11 Big Sur or later, on Intel or Apple Silicon. The first time you play a song, Lyricelle needs an internet connection to fetch lyrics. It is not available in the Mac App Store.
+Lyricelle is made for Touch Bar MacBooks running macOS 11 Big Sur or later, on Intel or Apple Silicon. On a Mac without a Touch Bar, the current lyric line is shown in the menu bar instead. The first time you play a song, Lyricelle needs an internet connection to fetch lyrics. It is not available in the Mac App Store.
 
 1. Download the build for your Mac from the [latest release](https://github.com/motionzlol/lyricelle/releases/latest): `Lyricelle-arm64.zip` on Apple Silicon, or `Lyricelle-intel.zip` on Intel.
 2. Unzip it and drag `Lyricelle.app` into **Applications**.
@@ -55,6 +56,8 @@ To update, quit Lyricelle first, then download the zip for your Mac from the [la
 | ✕ | Collapse the bar into the Control Strip |
 | ♪ in the Control Strip | Bring the bar back |
 | ♪ in the menu bar | Show Lyricelle, Check for Updates…, Quit Lyricelle |
+
+When lyrics are shown in the menu bar (no Touch Bar, or `--display menubar` or `both`), the menu bar item displays the current lyric line with the sung part highlighted instead of **♪**. Pressing ✕ or sending `SIGUSR2` folds it back to **♪**; **Show Lyricelle** brings the line back.
 
 While Lyricelle is running, a **♪** icon appears in the menu bar. Its menu has **Show Lyricelle**, **Check for Updates…**, and **Quit Lyricelle**. If you cannot use the menu, `pkill -TERM -x Lyricelle` or Activity Monitor also quits it. Avoid force-quitting, which can leave the Control Strip item behind until the Touch Bar service restarts.
 
@@ -103,7 +106,7 @@ cargo clippy --workspace --release --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-`lyricelle [IDLE_TEXT]` sets the placeholder text shown when nothing is playing (default: `Nothing playing`). `--help` prints the full usage text and signals. Issues and pull requests are welcome.
+`lyricelle [IDLE_TEXT]` sets the placeholder text shown when nothing is playing (default: `Nothing playing`). `--display auto|menubar|touchbar|both` picks where lyrics are shown (default `auto`: Touch Bar if this Mac has one, menu bar otherwise). `--help` prints the full usage text and signals. Issues and pull requests are welcome.
 
 ## License
 

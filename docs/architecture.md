@@ -14,8 +14,13 @@ Dependencies point downward only:
 main.rs
   ├── config.rs             pure CLI parsing and usage text
   ├── app.rs                AppKit lifecycle, delegate callbacks and actions, main timer, on-demand 60 fps lyric timer
+  │     ├── display.rs      display mode, output routing to the Touch Bar and menu bar
   │     ├── signals.rs      POSIX signal flags (no AppKit knowledge)
   │     ├── sync.rs         mutex locking that tolerates poisoned locks
+  │     ├── menubar/
+  │     │     ├── mod.rs        status item and menu
+  │     │     ├── alerts.rs     update-check alerts
+  │     │     └── lyrics.rs     menu bar lyric line renderer and window math
   │     ├── now_playing/
   │     │     ├── mod.rs        helper process lifecycle, pending slots, commands
   │     │     └── frames.rs     metadata/timing frame parser
@@ -54,7 +59,6 @@ main.rs
   │                 ├── lane.rs     lane measurement, clip/marquee math, sweep drawing
   │                 └── dots.rs     instrumental break geometry and brightness sweep
   ├── objc.rs               raw runtime, AppKit, strings, geometry
-  ├── menubar.rs            menu bar status item and update alert UI (outside the Touch Bar)
   └── (lyrics uses only std + the system curl binary; no third-party crates)
 
 crates/adapter/            separate cdylib loaded by /usr/bin/perl
@@ -130,11 +134,23 @@ crates/adapter/            separate cdylib loaded by /usr/bin/perl
   60 fps lyric animation tick (`onLyricTick:`, added to the main run loop's
   common modes while running so tracking cannot pause it). `swipe_command`
   maps a horizontal translation to a media command and is unit-tested.
-- **`menubar.rs`** builds the app-level AppKit chrome outside the Touch Bar:
-  the `♪` `NSStatusItem` + `NSMenu` and the `NSAlert` used for update notices.
-  It exports `install_status_item(target)` and `show_pending_notice()`; the
-  delegate actions stay in `app.rs`. Alerts are guarded so a nested main-loop
-  tick cannot re-enter `runModal`, and notices queue in `update.rs`.
+  Lifecycle callbacks delegate to `display::start`, `display::tick`,
+  `display::present`, `display::minimize`, and `display::shutdown`.
+- **`display.rs`** resolves `--display auto|menubar|touchbar|both` against
+  Touch Bar availability (`touchbar::available()` probes the backlight
+  backend) and keeps the active outputs. A requested Touch Bar with no
+  hardware, or a failed `touchbar::install`, falls back to the menu bar. It
+  fans timing, track, lyric status, refresh, and present/minimize calls out to
+  whichever displays are active; duration is kept here for lyric lookup.
+  `resolve` is pure and unit-tested.
+- **`menubar/`** builds the app-level AppKit chrome outside the Touch Bar:
+  `mod.rs` owns the `♪` `NSStatusItem` + `NSMenu` and exports
+  `install_status_item(target) -> button`; `alerts.rs` owns the `NSAlert` used
+  for update notices and `show_pending_notice()`; `lyrics.rs` renders the
+  lyric line into the status button's attributed title when the menu bar is
+  an active output. The delegate actions stay in `app.rs`. Alerts are guarded
+  so a nested main-loop tick cannot re-enter `runModal`, and notices queue in
+  `update.rs`.
 - **`signals.rs`** is tiny on purpose: the C signal handler only sets atomics.
   AppKit work always happens later on the main thread.
 - **`config.rs`** is pure Rust and unit-tested; no Cocoa is initialized in tests.
@@ -215,16 +231,18 @@ bundle, at `liblyricelle_adapter.dylib` next to a development binary, or at
    `"Nothing playing"`).
 2. `app::run` installs signal handlers, creates an accessory `NSApplication`,
    and registers a runtime-built Objective-C delegate class.
-3. `applicationDidFinishLaunching:` asks `touchbar` to install the UI (the
-   initial state is the idle placeholder), calls `menubar::install_status_item`
-   to create the menu bar status item (`♪` with Show Lyricelle, Check for
-   Updates…, Quit Lyricelle), schedules a 0.1 s repeating main timer in common
-   run-loop modes, presents the bar, and
-   starts the now-playing helper. A helper start failure is logged and
-   non-fatal. The 60 fps lyric timer is created lazily by
-   `set_lyric_timer_running` only while `touchbar::needs_lyric_animation()`
-   reports work (playing lyrics or an unfinished slide/fade transition), and
-   is invalidated when paused, static, or collapsed.
+3. `applicationDidFinishLaunching:` installs the menu bar status item (`♪`
+   with Show Lyricelle, Check for Updates…, Quit Lyricelle), then calls
+   `display::start` with the parsed `--display` choice and the status button.
+   `display::start` resolves the outputs, installs the Touch Bar UI when it is
+   active (falling back to the menu bar on failure), installs the menu bar
+   lyric renderer when it is active, and presents the Touch Bar. It then
+   schedules a 0.1 s repeating main timer in common run-loop modes and starts
+   the now-playing helper. A helper start failure is logged and non-fatal. The
+   60 fps lyric timer is created lazily by `set_lyric_timer_running` only
+   while `display::needs_lyric_animation()` reports work (playing lyrics or an
+   unfinished slide/fade transition), and is invalidated when paused, static,
+   or collapsed.
 4. The bar stays up across app switches because it is presented with
    `presentSystemModalTouchBar:placement:systemTrayItemIdentifier:` using
    placement `1` (the expanded, system-modal bar).
@@ -239,23 +257,24 @@ bundle, at `liblyricelle_adapter.dylib` next to a development binary, or at
 6. Quitting is available from the menu bar **Quit Lyricelle** item
    (`quitApp:`), and `SIGINT`, `SIGTERM`, or `SIGHUP` set the stop flag. Both
    call `-[NSApplication terminate:]`, which runs `applicationWillTerminate:`;
-   `touchbar::dismiss()` calls `dismissSystemModalTouchBar:`, clears Control
-   Strip presence, removes the tray item, and resets the lyric views;
+   `display::shutdown()` calls `touchbar::dismiss()` (which calls
+   `dismissSystemModalTouchBar:`, clears Control Strip presence, removes the
+   tray item, and resets the lyric views) and drops the active-output state;
    `lyrics::stop()` invalidates pending lookups and retry state; and
    `now_playing::stop()` kills the helper. The status item is retained for the
    life of the process and disappears when the app exits. These are idempotent
    and are called again after the event loop returns as a safety net.
 
-On each 0.1 s tick, `onMainLoopTick:` handles signals, takes any pending timing
-and track updates, pushes them into `touchbar::set_playback_timing` /
-`touchbar::set_now_playing`, starts or reuses a lyric lookup for a new track,
-takes a finished lyric result if any, calls `lyrics::maybe_retry()` to retry a
-transient failure once its backoff has elapsed, calls
-`touchbar::refresh_playback_time`, starts or stops the 60 fps lyric timer,
-calls `menubar::show_pending_notice()` to show a queued update-check notice as
-an NSAlert (unless one is already open), and otherwise lets the run loop idle.
-`onLyricTick:` calls `touchbar::refresh_lyrics` while the timer is running. All
-AppKit work stays on the main thread.
+On each 0.1 s tick, `onMainLoopTick:` handles signals, calls `display::tick`,
+starts or stops the 60 fps lyric timer from `display::needs_lyric_animation()`,
+and calls `menubar::show_pending_notice()` to show a queued update-check
+notice as an NSAlert (unless one is already open). `display::tick` takes any
+pending timing and track updates, pushes them to the active displays, starts or
+reuses a lyric lookup for a new track, takes a finished lyric result if any,
+calls `lyrics::maybe_retry()` to retry a transient failure once its backoff has
+elapsed, and calls `touchbar::refresh_playback_time` when the Touch Bar is
+active. `onLyricTick:` calls `display::refresh_lyrics` while the timer is
+running. All AppKit work stays on the main thread.
 
 ## Keeping the Touch Bar awake
 
@@ -619,28 +638,41 @@ spans 924–996 pt.
 
 ## Menu bar item
 
-`menubar.rs` installs an `NSStatusItem` (`♪`, `NSVariableStatusItemLength`,
+`menubar/mod.rs` installs an `NSStatusItem` (`♪`, `NSVariableStatusItemLength`,
 tooltip "Lyricelle") with an `NSMenu` containing:
 
-- **Show Lyricelle** → `showBar:` → `touchbar::present()`
+- **Show Lyricelle** → `showBar:` → `display::present()`
 - **Check for Updates…** → `checkForUpdates:` → `update::spawn_manual_check()`
 - **Quit Lyricelle** → `quitApp:` → `-[NSApplication terminate:]`
 
-The menu items target the app delegate. The status item is created after the
-Touch Bar installs and retained for the life of the process (the system removes
+The menu items target the app delegate. The status item is created before
+`display::start` and retained for the life of the process (the system removes
 it when the app exits). `menubar::show_pending_notice` skips while an alert is
 open so nested main-loop ticks cannot stack modal alerts; notices stay queued in
 `update.rs` until the open alert returns. The status item is the discoverable
 way to quit an `LSUIElement` app (and the only route to a manual update check
 outside the terminal).
 
+When the menu bar is an active lyric display (`--display menubar` or `both`,
+or any mode on a Mac without a Touch Bar), `menubar/lyrics.rs` sets the status
+button's `attributedTitle` instead of the plain `♪` title. The menu stays
+attached. It composes an `NSAttributedString` from the current line: the sung
+prefix in `labelColor`, the rest in `secondaryLabelColor`, or a dim status
+string while loading/failed. Long lines are windowed around the sweep head
+using prefix widths measured with `sizeWithAttributes:` (the same fixed 62%
+focus fraction as the Touch Bar), capped at 220 pt. `visible_range` is pure
+and unit-tested. The renderer holds its own playback clock anchor so
+`touchbar/` stays untouched, redraws at most every 33 ms from the 60 fps timer,
+and shows `♪` when idle, paused-collapsed (`SIGUSR2`/✕), or between lines.
+Backing vocals and the scrolling dots are not shown in the menu bar.
+
 ## Signals
 
 | Signal | Flag | Main-thread action |
 |---|---|---|
 | `SIGHUP`, `SIGINT`, `SIGTERM` | stop | `-[NSApplication terminate:]` |
-| `SIGUSR1` | open | `touchbar::present()` |
-| `SIGUSR2` | close | `touchbar::minimize()` |
+| `SIGUSR1` | open | `display::present()` |
+| `SIGUSR2` | close | `display::minimize()` |
 
 The signal handler uses only atomic stores, so it is async-signal-safe. The
 timer polls these flags on the main thread, avoiding AppKit calls from a signal
@@ -685,10 +717,11 @@ already made it an accessory) but keeps a bare binary usable for development.
 - **Timing logic stays pure.** `lyrics/model.rs` and `lyrics/parse/` contain
   no AppKit code and are unit-tested; keep new lyric math there.
 - **AppKit is split by ownership.** `touchbar/` owns everything that draws on
-  or controls the Touch Bar; `menubar.rs` owns app-level chrome outside it
-  (status item, menu, update alerts); `app.rs` stays lifecycle, timers,
+  or controls the Touch Bar; `menubar/` owns app-level chrome outside it
+  (status item, menu, menu bar lyrics, update alerts); `display.rs` decides
+  which outputs are active and routes state; `app.rs` stays lifecycle, timers,
   delegate actions, and the pump. New Touch Bar rendering belongs in
-  `touchbar/lyrics/`.
+  `touchbar/lyrics/`, menu bar rendering in `menubar/lyrics.rs`.
 - **Gate sleep prevention and 60 fps work.** Sleep prevention is decided by
   `touchbar::should_keep_awake` (presented + track + playing). New animated
   lyric states must be reported by `touchbar::needs_lyric_animation` so the
