@@ -3,7 +3,7 @@
 //! used when lyrics go in the menu bar (--display or no touch bar). button
 //! keeps its menu. ♪ / status text are an attributed title; the lyric line is
 //! an image so sweep + scroll move smooth instead of stepping per char.
-//! redraws capped around 30fps.
+//! redraws capped around 48fps.
 
 use std::ffi::c_void;
 use std::ptr;
@@ -20,10 +20,17 @@ const FONT_SIZE: f64 = 13.0;
 const MAX_WIDTH: f64 = 220.0;
 // where the sweep head sits while scrolling
 const HORIZONTAL_FOCUS: f64 = 0.62;
+// width of the soft edge fade on scrolled lines
+const SCROLL_FADE: f64 = 14.0;
+// kCGBlendModeDestinationIn
+const BLEND_DESTINATION_IN: i32 = 22;
 // a bit of room top/bottom so glyph edges don't clip
 const VERTICAL_PADDING: f64 = 1.0;
-// status item updates are pricey, cap redraws around 30fps
-const REDRAW_INTERVAL: Duration = Duration::from_millis(33);
+// status item updates are pricey, cap redraws at 48fps
+const REDRAW_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 48);
+// new line slides up and fades in over this long
+const LINE_ANIMATE: Duration = Duration::from_millis(180);
+const LINE_RISE: f64 = 5.0;
 // rgba8888 premultiplied: kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big
 const BITMAP_INFO: u32 = 16385;
 
@@ -36,6 +43,7 @@ const STATUS_INSTRUMENTAL: &str = "Instrumental";
 type CGContextRef = *mut c_void;
 type CGColorSpaceRef = *mut c_void;
 type CGImageRef = *mut c_void;
+type CGGradientRef = *mut c_void;
 
 extern "C" {
     static NSAppearanceNameAqua: Id;
@@ -63,6 +71,22 @@ extern "C" {
     fn CGContextDrawImage(context: CGContextRef, rect: objc::CGRect, image: CGImageRef);
     fn CGContextSaveGState(context: CGContextRef);
     fn CGContextRestoreGState(context: CGContextRef);
+    fn CGContextSetAlpha(context: CGContextRef, alpha: f64);
+    fn CGContextSetBlendMode(context: CGContextRef, mode: i32);
+    fn CGContextDrawLinearGradient(
+        context: CGContextRef,
+        gradient: CGGradientRef,
+        start: objc::CGPoint,
+        end: objc::CGPoint,
+        options: u32,
+    );
+    fn CGGradientCreateWithColorComponents(
+        space: CGColorSpaceRef,
+        components: *const f64,
+        locations: *const f64,
+        count: usize,
+    ) -> CGGradientRef;
+    fn CGGradientRelease(gradient: CGGradientRef);
     fn CGImageRelease(image: CGImageRef);
     fn CGImageCreateWithImageInRect(image: CGImageRef, rect: objc::CGRect) -> CGImageRef;
 }
@@ -98,6 +122,7 @@ enum Shown {
         width: i64,
         scroll: i64,
         bright: i64,
+        enter: i64,
     },
 }
 
@@ -121,7 +146,9 @@ struct MenubarLyrics {
     window_ctx: CGContextRef,
     window_scale: f64,
     shown: Option<Shown>,
-    last_draw: Option<Instant>,
+    next_draw: Option<Instant>,
+    last_line: Option<usize>,
+    line_started: Option<Instant>,
 }
 
 // appkit pointers are main-thread only, kept under STATE
@@ -156,7 +183,9 @@ pub(crate) fn install(button: Id) {
             window_ctx: ptr::null_mut(),
             window_scale: 0.0,
             shown: None,
-            last_draw: None,
+            next_draw: None,
+            last_line: None,
+            line_started: None,
         }
     };
     let mut guard = lock_or_recover(&STATE);
@@ -217,6 +246,8 @@ pub(crate) fn set_lyrics_status(status: LyricsStatus) {
     redraw_now(|ui, now| {
         ui.status = status;
         ui.shown = None;
+        ui.last_line = None;
+        ui.line_started = None;
         unsafe { draw(ui, now) };
     });
 }
@@ -228,14 +259,34 @@ pub(crate) fn refresh() {
         return;
     };
     let now = Instant::now();
-    if ui
-        .last_draw
-        .is_some_and(|at| now.saturating_duration_since(at) < REDRAW_INTERVAL)
-    {
+    let Some(next_draw) = schedule_frame(ui.next_draw, now, REDRAW_INTERVAL) else {
         return;
-    }
-    ui.last_draw = Some(now);
+    };
+    ui.next_draw = Some(next_draw);
     unsafe { draw(ui, now) };
+}
+
+// the 60fps lyric timer ticks faster than 48fps; nudge the deadline so the
+// average cadence lands on 48 without dropping to every other tick
+fn schedule_frame(next_due: Option<Instant>, now: Instant, interval: Duration) -> Option<Instant> {
+    let Some(due) = next_due else {
+        return Some(now + interval);
+    };
+    if now < due {
+        return None;
+    }
+    let next = if now.saturating_duration_since(due) >= interval {
+        now + interval
+    } else {
+        due + interval
+    };
+    Some(next)
+}
+
+fn is_playing(ui: &MenubarLyrics) -> bool {
+    ui.anchor
+        .as_ref()
+        .is_some_and(|anchor| anchor.timing.rate.is_finite() && anchor.timing.rate > 0.0)
 }
 
 // any work for the lyric timer?
@@ -247,11 +298,9 @@ pub(crate) fn needs_animation() -> bool {
     if !ui.enabled || !ui.presented || !ui.has_track {
         return false;
     }
-    let playing = ui
-        .anchor
-        .as_ref()
-        .is_some_and(|anchor| anchor.timing.rate.is_finite() && anchor.timing.rate > 0.0);
-    playing && matches!(&ui.status, LyricsStatus::Ready(_))
+    // keep ticking until the final animation frame clears line_started
+    let animating = ui.line_started.is_some();
+    (is_playing(ui) || animating) && matches!(&ui.status, LyricsStatus::Ready(_))
 }
 
 fn redraw_now(draw_ui: impl FnOnce(&mut MenubarLyrics, Instant)) {
@@ -260,7 +309,7 @@ fn redraw_now(draw_ui: impl FnOnce(&mut MenubarLyrics, Instant)) {
         return;
     };
     let now = Instant::now();
-    ui.last_draw = Some(now);
+    ui.next_draw = Some(now + REDRAW_INTERVAL);
     draw_ui(ui, now);
 }
 
@@ -283,7 +332,7 @@ unsafe fn draw_inner(ui: &mut MenubarLyrics, now: Instant) {
         show_symbol(ui);
         return;
     }
-    let (text, sweep) = match &ui.status {
+    let (text, sweep, index) = match &ui.status {
         LyricsStatus::Loading => return show_status(ui, STATUS_LOADING),
         LyricsStatus::Instrumental => return show_status(ui, STATUS_INSTRUMENTAL),
         LyricsStatus::Unavailable => return show_status(ui, STATUS_UNAVAILABLE),
@@ -300,10 +349,15 @@ unsafe fn draw_inner(ui: &mut MenubarLyrics, now: Instant) {
             if line.text.is_empty() {
                 return show_symbol(ui);
             }
-            (line.text.clone(), sweep_position(line, elapsed))
+            (line.text.clone(), sweep_position(line, elapsed), index)
         }
     };
-    draw_line(ui, &text, sweep);
+    if ui.last_line != Some(index) {
+        ui.last_line = Some(index);
+        // paused/seeking lines just appear; no slow timer start or blank flash
+        ui.line_started = is_playing(ui).then_some(now);
+    }
+    draw_line(ui, &text, sweep, now);
 }
 
 fn clock_state(anchor: Option<&TimeAnchor>, now: Instant) -> (f64, f64) {
@@ -342,7 +396,7 @@ fn tenths(value: f64) -> i64 {
     (value * 10.0).round() as i64
 }
 
-unsafe fn draw_line(ui: &mut MenubarLyrics, text: &str, sweep: f64) {
+unsafe fn draw_line(ui: &mut MenubarLyrics, text: &str, sweep: f64, now: Instant) {
     if ui.layout.as_ref().is_none_or(|layout| layout.text != text) {
         ui.layout = Some(build_layout(text, ui.attrs_bright));
     }
@@ -359,18 +413,37 @@ unsafe fn draw_line(ui: &mut MenubarLyrics, text: &str, sweep: f64) {
         show_symbol(ui);
         return;
     }
+    let (enter, rise, enter_key) = line_animation(ui.line_started, now);
+    if ui
+        .line_started
+        .is_some_and(|started| now.saturating_duration_since(started) >= LINE_ANIMATE)
+    {
+        ui.line_started = None;
+    }
     let key = Shown::Line {
         text: text.to_owned(),
         width: tenths(geometry.visible_width),
         scroll: tenths(geometry.scroll_x),
         bright: tenths(geometry.bright_x),
+        enter: enter_key,
     };
     if ui.shown.as_ref() == Some(&key) {
         return;
     }
-    if render_line_image(ui, &geometry) {
+    if render_line_image(ui, &geometry, enter, rise) {
         ui.shown = Some(key);
     }
+}
+
+fn line_animation(started: Option<Instant>, now: Instant) -> (f64, f64, i64) {
+    let Some(started) = started else {
+        return (1.0, 0.0, 1000);
+    };
+    let raw = (now.saturating_duration_since(started).as_secs_f64() / LINE_ANIMATE.as_secs_f64())
+        .clamp(0.0, 1.0);
+    let enter = 1.0 - (1.0 - raw).powi(3);
+    let rise = -LINE_RISE * (1.0 - enter);
+    (enter, rise, (enter * 1000.0).round() as i64)
 }
 
 // rebuild colors when menubar flips light/dark
@@ -553,7 +626,12 @@ unsafe fn render_text_image(
 }
 
 // blit the visible slice onto the button and return whether it worked
-unsafe fn render_line_image(ui: &mut MenubarLyrics, geometry: &LineGeometry) -> bool {
+unsafe fn render_line_image(
+    ui: &mut MenubarLyrics,
+    geometry: &LineGeometry,
+    enter: f64,
+    rise: f64,
+) -> bool {
     let scale = backing_scale(ui.button);
     let cg = ensure_window_context(ui, scale);
     if cg.is_null() {
@@ -568,8 +646,10 @@ unsafe fn render_line_image(ui: &mut MenubarLyrics, geometry: &LineGeometry) -> 
     let height = ui.line_height;
 
     CGContextClearRect(cg, objc::rect(0.0, 0.0, MAX_WIDTH, height));
-    let full_rect = objc::rect(-geometry.scroll_x, 0.0, line.width, height);
+    let full_rect = objc::rect(-geometry.scroll_x, rise, line.width, height);
 
+    CGContextSaveGState(cg);
+    CGContextSetAlpha(cg, enter);
     CGContextSaveGState(cg);
     CGContextClipToRect(cg, objc::rect(0.0, 0.0, geometry.visible_width, height));
     CGContextDrawImage(cg, full_rect, line.dim_image);
@@ -581,6 +661,9 @@ unsafe fn render_line_image(ui: &mut MenubarLyrics, geometry: &LineGeometry) -> 
         CGContextDrawImage(cg, full_rect, line.bright_image);
         CGContextRestoreGState(cg);
     }
+    CGContextRestoreGState(cg);
+
+    apply_scroll_fade(cg, geometry, line.width, height);
 
     let full = CGBitmapContextCreateImage(cg);
     if full.is_null() {
@@ -614,6 +697,69 @@ unsafe fn render_line_image(ui: &mut MenubarLyrics, geometry: &LineGeometry) -> 
     msg!((), (Id), ui.button, c"setImage:", image);
     release_object(image);
     true
+}
+
+// (fade left, fade right) for a line scrolled inside the visible window
+fn scroll_fades(geometry: &LineGeometry, total_width: f64) -> (bool, bool) {
+    let left = geometry.scroll_x > 0.5;
+    let right = geometry.scroll_x + geometry.visible_width < total_width - 0.5;
+    (left, right)
+}
+
+// soften whichever edges of a scrolled line are cut off
+unsafe fn apply_scroll_fade(
+    cg: CGContextRef,
+    geometry: &LineGeometry,
+    total_width: f64,
+    height: f64,
+) {
+    let (fade_left, fade_right) = scroll_fades(geometry, total_width);
+    if (!fade_left && !fade_right) || geometry.visible_width <= 0.0 {
+        return;
+    }
+    let fade = SCROLL_FADE.min(geometry.visible_width / 2.0);
+    let space = CGColorSpaceCreateDeviceRGB();
+    if space.is_null() {
+        return;
+    }
+    let colors = [1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+    let locations = [0.0, 1.0];
+    let gradient =
+        CGGradientCreateWithColorComponents(space, colors.as_ptr(), locations.as_ptr(), 2);
+    if !gradient.is_null() {
+        if fade_left {
+            CGContextSaveGState(cg);
+            CGContextClipToRect(cg, objc::rect(0.0, 0.0, fade, height));
+            CGContextSetBlendMode(cg, BLEND_DESTINATION_IN);
+            CGContextDrawLinearGradient(
+                cg,
+                gradient,
+                objc::CGPoint { x: 0.0, y: 0.0 },
+                objc::CGPoint { x: fade, y: 0.0 },
+                0,
+            );
+            CGContextRestoreGState(cg);
+        }
+        if fade_right {
+            let edge = geometry.visible_width;
+            CGContextSaveGState(cg);
+            CGContextClipToRect(cg, objc::rect(edge - fade, 0.0, fade, height));
+            CGContextSetBlendMode(cg, BLEND_DESTINATION_IN);
+            CGContextDrawLinearGradient(
+                cg,
+                gradient,
+                objc::CGPoint { x: edge, y: 0.0 },
+                objc::CGPoint {
+                    x: edge - fade,
+                    y: 0.0,
+                },
+                0,
+            );
+            CGContextRestoreGState(cg);
+        }
+        CGGradientRelease(gradient);
+    }
+    CGColorSpaceRelease(space);
 }
 
 // one bitmap reused every frame, redone if scale changes
@@ -674,6 +820,8 @@ fn backing_scale(button: Id) -> f64 {
 }
 
 unsafe fn show_symbol(ui: &mut MenubarLyrics) {
+    ui.last_line = None;
+    ui.line_started = None;
     if ui.shown.as_ref() == Some(&Shown::Symbol) {
         return;
     }
@@ -682,6 +830,8 @@ unsafe fn show_symbol(ui: &mut MenubarLyrics) {
 }
 
 unsafe fn show_status(ui: &mut MenubarLyrics, text: &'static str) {
+    ui.last_line = None;
+    ui.line_started = None;
     let key = Shown::Status(text);
     if ui.shown.as_ref() == Some(&key) {
         return;
@@ -819,7 +969,11 @@ fn width_at(prefix: &[f64], position: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::window_geometry;
+    use super::{
+        line_animation, schedule_frame, scroll_fades, window_geometry, LineGeometry, LINE_ANIMATE,
+        LINE_RISE, REDRAW_INTERVAL,
+    };
+    use std::time::{Duration, Instant};
 
     // pretend every char is `width` points wide
     fn prefix(count: usize, width: f64) -> Vec<f64> {
@@ -882,6 +1036,81 @@ mod tests {
             assert!(geometry.bright_x >= 0.0);
             assert!(geometry.bright_x <= geometry.visible_width);
         }
+    }
+
+    #[test]
+    fn scroll_fades_only_cut_off_edges() {
+        let line = prefix(60, 10.0);
+        let start = window_geometry(&line, 0.0, 220.0);
+        assert_eq!(scroll_fades(&start, line[60]), (false, true));
+        let early = window_geometry(&line, 10.0, 220.0);
+        assert_eq!(scroll_fades(&early, line[60]), (false, true));
+        let middle = window_geometry(&line, 30.0, 220.0);
+        assert_eq!(scroll_fades(&middle, line[60]), (true, true));
+        let end = window_geometry(&line, 60.0, 220.0);
+        assert_eq!(scroll_fades(&end, line[60]), (true, false));
+
+        let short = prefix(10, 10.0);
+        let fits = window_geometry(&short, 5.0, 220.0);
+        assert_eq!(scroll_fades(&fits, short[10]), (false, false));
+
+        let tiny_scroll = LineGeometry {
+            visible_width: 220.0,
+            scroll_x: 0.4,
+            bright_x: 0.0,
+        };
+        assert_eq!(scroll_fades(&tiny_scroll, 300.0), (false, true));
+        let tiny_right = LineGeometry {
+            visible_width: 220.0,
+            scroll_x: 80.0,
+            bright_x: 0.0,
+        };
+        assert_eq!(scroll_fades(&tiny_right, 300.4), (true, false));
+    }
+
+    #[test]
+    fn frames_schedule_at_average_48fps_on_a_60fps_tick() {
+        let start = Instant::now();
+        let mut next_due = None;
+        let mut draws = 0;
+        for tick in 0..=60 {
+            let now = start + Duration::from_nanos(tick * 1_000_000_000 / 60);
+            if let Some(next) = schedule_frame(next_due, now, REDRAW_INTERVAL) {
+                next_due = Some(next);
+                draws += 1;
+            }
+        }
+        assert!(
+            (47..=49).contains(&draws),
+            "drew {draws} frames in a second"
+        );
+    }
+
+    #[test]
+    fn new_line_eases_up_and_fades_in() {
+        let start = Instant::now();
+        assert_eq!(line_animation(None, start), (1.0, 0.0, 1000));
+
+        let (enter, rise, key) = line_animation(Some(start), start);
+        assert_eq!(enter, 0.0);
+        assert_eq!(rise, -LINE_RISE);
+        assert_eq!(key, 0);
+
+        let mid = start + LINE_ANIMATE / 2;
+        let (enter, rise, key) = line_animation(Some(start), mid);
+        assert!(enter > 0.5 && enter < 1.0);
+        assert!(rise < 0.0 && rise > -LINE_RISE);
+        assert!(key > 500 && key < 1000);
+
+        let done = start + LINE_ANIMATE;
+        let (enter, rise, key) = line_animation(Some(start), done);
+        assert_eq!(enter, 1.0);
+        assert_eq!(rise, 0.0);
+        assert_eq!(key, 1000);
+        assert_eq!(
+            line_animation(Some(start), done + Duration::from_millis(1)).0,
+            1.0
+        );
     }
 
     #[test]
