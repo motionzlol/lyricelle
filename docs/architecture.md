@@ -503,9 +503,8 @@ fractional character index: linear across each word, gliding through gaps and
 spaces, resting at the line end. `BackingVocal::sweep_position(elapsed)` runs
 the same math over the backing words, so the backing lane has an independent
 sweep head. `touchbar::refresh_lyrics` runs at 60 fps while the on-demand timer
-is active, adds `LYRIC_SWEEP_LEAD_SECONDS` (0.28 s) to the extrapolated
-playback position to offset Touch Bar render/scanout latency, and passes the
-track duration for the dot-outro decision. Because the wipe uses proportional
+is active, passes the extrapolated playback position straight to the sweep
+(no lead offset), and passes the track duration for the dot-outro decision. Because the wipe uses proportional
 glyph widths, `touchbar/lyrics/lane.rs` measures the pixel width of every
 character prefix when a line is loaded. Each lane's bright label lives inside
 its own layer-backed clip view whose width is `text_x + head_px + 5 pt`,

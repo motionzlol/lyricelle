@@ -92,8 +92,6 @@ const LYRIC_RIGHT_GAP: f64 = 8.0;
 const LYRIC_RIGHT: f64 = TIME_LABEL_X - LYRIC_RIGHT_GAP;
 const LYRIC_X: f64 = NOW_TEXT_X + NOW_TEXT_MAX_WIDTH + LYRIC_GAP;
 const LYRIC_WIDTH: f64 = LYRIC_RIGHT - LYRIC_X;
-// Advances the lyric clock to offset Touch Bar render/scanout latency.
-const LYRIC_SWEEP_LEAD_SECONDS: f64 = 0.28;
 
 const ARTIST_TEXT_WHITE: f64 = 0.66;
 const IDLE_TEXT_WHITE: f64 = 0.62;
@@ -295,11 +293,7 @@ pub(crate) fn refresh_lyrics() {
     }
     let now = Instant::now();
     let (elapsed, duration) = clock_state(now);
-    lyrics::refresh(
-        elapsed.map(|seconds| seconds + LYRIC_SWEEP_LEAD_SECONDS),
-        duration,
-        now,
-    );
+    lyrics::refresh(elapsed, duration, now);
 }
 
 /// Re-renders the elapsed/total time label when its text changes.
