@@ -261,7 +261,7 @@ bundle, at `liblyricelle_adapter.dylib` next to a development binary, or at
 2. `app::run` installs signal handlers, creates an accessory `NSApplication`,
    and registers a runtime-built Objective-C delegate class.
 3. `applicationDidFinishLaunching:` installs the menu bar status item (`♪`
-   with Show Lyricelle, Display, Check for Updates…, Quit Lyricelle), then
+   with Show Lyricelle, Check for Updates…, Display, Quit Lyricelle), then
    resolves the display choice (`--display`, else the saved setting, else
    `auto`) and calls `display::start` with it and the status button.
    `display::start` resolves the outputs, installs the Touch Bar UI whenever

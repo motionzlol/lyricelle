@@ -478,6 +478,9 @@ unsafe fn ensure_line_draw(ui: &mut MenubarLyrics, text: &str, width: f64) {
         dim_image,
         bright_image,
     });
+    // rebuilt bitmaps -> make sure the next draw blits them even if
+    // geometry didn't change (paused line, moving between displays)
+    ui.shown = None;
 }
 
 // draw one attributed line into a bitmap
