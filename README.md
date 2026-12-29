@@ -68,7 +68,7 @@ on macs without a touch bar the touch bar options appear greyed out. if lyrics s
   <img src="docs/readme/steps.svg" alt="Install in three steps: download the zip for your mac from the latest release, unzip it and move Lyricelle.app into Applications, then open it and allow it under Privacy and Security, Open Anyway" width="100%" />
 </p>
 
-**before you start:** you need macOS 11 big sur or later, on apple silicon or intel. on macOS 11 or 12, the setting in step three lives under **System Preferences → Security & Privacy → General → Open Anyway**.
+**before you start:** you need macOS 11 big sur or later, on apple silicon or intel. on macOS 11 or 12, that setting lives under **System Preferences → Security & Privacy → General → Open Anyway**.
 
 > [!NOTE]
 > every song needs an internet connection the first time lyricelle looks it up. once found, the lyrics are saved and work offline from then on.
@@ -79,11 +79,11 @@ on macs without a touch bar the touch bar options appear greyed out. if lyrics s
 <a id="updating" name="updating"></a>
 <img src="docs/readme/updating.svg" alt="updating" width="100%" />
 
-lyricelle quietly checks github for a new release at launch. after a successful check it waits 24 hours before checking again. if there's something newer, you'll get a popup with an **open release page** button. you can also look right away via **check for updates…** in the menu bar menu.
+lyricelle quietly checks github for a new release at launch. after a successful check it waits 24 hours before checking again. if there's something newer, you'll get a popup with an **open release page** button. you can also look right away via **check for updates…** in the menu in the menu bar.
 
 to update yourself, tick these off:
 
-- [ ] quit lyricelle from the menu bar menu
+- [ ] quit lyricelle from the menu in the menu bar
 - [ ] download the zip for your mac from the [latest release](https://github.com/motionzlol/lyricelle/releases/latest)
 - [ ] unzip it and swap the new `Lyricelle.app` for the old one in **Applications**
 - [ ] open it again
@@ -132,14 +132,14 @@ that's the first-launch approval. allow it under **Open Anyway** as shown in [in
 <details>
 <summary><b>i can't see the bar</b></summary>
 
-first make sure lyricelle is running. then tap <kbd>♪</kbd> in the control strip or choose **show lyricelle** from the menu bar menu, since the bar may just be folded away.
+first make sure lyricelle is running. then tap <kbd>♪</kbd> in the control strip or choose **show lyricelle** from the menu in the menu bar, since the bar may just be folded away.
 
 </details>
 
 <details>
 <summary><b>the version number didn't change after updating</b></summary>
 
-you probably replaced the app while the old one was still open. quit lyricelle from the menu bar menu, replace `Lyricelle.app`, and open it again.
+you probably replaced the app while the old one was still open. quit lyricelle from the menu in the menu bar, replace `Lyricelle.app`, and open it again.
 
 </details>
 
