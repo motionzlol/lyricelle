@@ -203,21 +203,24 @@ The loader loads the dylib with `DynaLoader::dl_load_file`, installs the exporte
    not disturb steady playback. A computed elapsed that overshoots the track
    duration by more than 2 s marks the timestamp as stale and falls back to
    MediaRemote's elapsed value. While a tuple is unchanged, the anchored
-   elapsed is compared with the wall-clock value from the tuple: small
-   differences (0.1–3 s) nudge the anchor so a small error does not stick for
-   the rest of the track, while larger jumps are treated as wall-clock steps
-   and ignored.
+   elapsed is compared with the wall-clock value from the tuple: any nonzero
+   difference up to 3 s nudges the anchor, so even a small error does not stick
+   for the rest of the track, while larger jumps are treated as wall-clock
+   steps and ignored.
 3. Compares metadata (title/artist/album/artwork) and track identity
    (title/artist). It writes a metadata frame only when metadata changes and
    resets the tracker only on a title/artist change after the first poll, so
    album or artwork enrichment does not move the playback clock and joining a
    song mid-way at launch keeps its legitimate timestamp. `reset_after_track_change`
    remembers the ended track's tuple: if MediaRemote carries the old timing
-   (identical tuple, or a timestamp same/earlier than the ended track's)
-   together with the new metadata, the tracker starts the new track at zero
-   instead of anchoring on the stale tuple, which otherwise persisted until
-   the user paused. comparing timestamps rather than change-detection time
-   means a poll that notices the switch late still keeps a fresh timestamp. After any metadata frame write finishes, it computes timing
+   (identical tuple, or a timestamp older than the ended track's) together
+   with the new metadata, the tracker starts the new track at zero instead of
+   anchoring on the stale tuple, which otherwise persisted until the user
+   paused. A tuple that jumped away from the previous track's trajectory while
+   metadata was still old is treated as the next track's timing arriving
+   early, so it is kept instead of being guarded as stale. Comparing
+   timestamps rather than change-detection time means a poll that notices the
+   switch late still keeps a fresh timestamp. After any metadata frame write finishes, it computes timing
    from the monotonic tracker, stamps the shared monotonic capture instant, and
    writes a timing frame on every poll.
 4. A second thread reads single-byte playback commands from stdin and calls
@@ -438,15 +441,19 @@ timings are kept separate from the lead line.
   becomes one synthetic word.
 - Enhanced LRC is a fallback if a LRCLIB record has no usable `lyricsfile`.
   Inline `<mm:ss.xx>` tags become word ranges; plain LRC lines become one
-  linear word. A `<` that does not start a valid timestamp is kept as literal
+  linear word. A `[offset:ms]` tag shifts every line and word timestamp, with a
+  positive offset moving lyrics earlier. A `<` that does not start a valid timestamp is kept as literal
   text, so malformed tags such as `<3`, `<i>`, or a lone `<` cannot stall the
   parser. Untimed text before the first inline tag becomes its own word
-  starting at the line's `[mm:ss]` time, and the final word's end comes only
-  from a trailing timestamp.
+  starting at the line's `[mm:ss]` time, and the final word's end comes from a
+  trailing timestamp or a short estimated tail.
 
 After parsing, lines are sorted and trimmed; a line's end prefers its explicit
-end or the final word's own end, then the next line start (last line: +2.5 s),
-so a missing final timestamp never borrows an earlier word's end. Word coverage
+end or the final word's own end. A word-timed line whose final word has no end
+gets a short tail (the previous word's length, or 0.5 s) capped at the next
+line start, so the next line still gets its lead-in. Line-synced lines fall
+back to the next line start (last line: +2.5 s), and a missing word end never
+borrows an earlier word's end. Word coverage
 is extended to the first/last character of the line, and empty/invalid entries
 are dropped. Backing vocals are separated from the lead:
 
@@ -516,11 +523,13 @@ colors, alpha, and frame changes inside a disabled-action `CATransaction`.
 
 **Line changes and dots.** Two slots alternate, each holding either a line (and
 its optional backing lane) or the dot content. At a change, the outgoing
-content fades out and moves up 8 pt during the first 42% of a 0.42 s
-transition; the incoming content waits until 30% has elapsed, then fades in
-while rising 8 pt from below. Seek and rapid changes settle on the entering
-slot and restart from there. When paused, the sweep, dots, and clock hold; the
-wall-clock transition still finishes.
+content fades out and moves up 8 pt during the first 42% of the transition,
+while the incoming content starts fading in immediately and rises 8 pt from
+below. Line transitions last at most 0.42 s and end by the line's sung start,
+so a back-to-back or overlapping line swaps in immediately instead of fading
+in late. Seek and rapid changes settle on the entering slot and restart from
+there. When paused, the sweep, dots, and clock hold; the wall-clock transition
+still finishes.
 
 For dots, each slot owns three 8 pt round layer-backed views (13 pt apart),
 hidden while a text line is shown. Their brightness follows a soft sweep

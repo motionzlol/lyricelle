@@ -44,12 +44,11 @@ const STATUS_FONT_WEIGHT_MEDIUM: f64 = 0.23;
 const ALIGN_CENTER: i64 = 2;
 const LINE_BREAK_CLIPPING: i64 = 2;
 
-/// Content transition duration; must stay below `lyrics::LINE_LEAD`.
+/// Longest content transition; capped so a line's fade ends by its sung start.
 const TRANSITION_SECONDS: f64 = 0.42;
 const SLIDE_DISTANCE: f64 = 8.0;
-/// Transition timing: outgoing content leaves by 42%, incoming enters after 30%.
+/// Outgoing content leaves over the first 42% of the transition.
 const EXIT_PORTION: f64 = 0.42;
-const ENTER_DELAY: f64 = 0.30;
 
 const STATUS_LOADING: &str = "Finding lyrics…";
 const STATUS_UNAVAILABLE: &str = "No synced lyrics";
@@ -142,6 +141,7 @@ struct Transition {
     to_slot: usize,
     to: ActiveContent,
     started: Instant,
+    duration: f64,
 }
 
 struct PanelUi {
@@ -333,11 +333,7 @@ unsafe fn refresh_ready(
                 }
             }
         } else {
-            let raw = now
-                .saturating_duration_since(transition.started)
-                .as_secs_f64()
-                / TRANSITION_SECONDS.max(0.001);
-            if raw < 1.0 {
+            if transition_progress(&transition, now) < 1.0 {
                 render_transition(ui, lyrics, elapsed, transition, now);
                 return;
             }
@@ -368,6 +364,7 @@ unsafe fn refresh_ready(
             to_slot,
             to: target,
             started: now,
+            duration: transition_duration(target, lyrics, elapsed),
         };
         ui.transition = Some(transition);
         render_transition(ui, lyrics, elapsed, transition, now);
@@ -380,6 +377,27 @@ unsafe fn refresh_ready(
     }
 }
 
+// lines fade in by their sung start; back-to-back or overlapping lines swap
+// right away instead of arriving late
+fn transition_duration(to: ActiveContent, lyrics: &Lyrics, elapsed: f64) -> f64 {
+    match to {
+        ActiveContent::Line(index) => lyrics.lines.get(index).map_or(TRANSITION_SECONDS, |line| {
+            (line.start - elapsed).clamp(0.0, TRANSITION_SECONDS)
+        }),
+        ActiveContent::Dots { .. } => TRANSITION_SECONDS,
+    }
+}
+
+fn transition_progress(transition: &Transition, now: Instant) -> f64 {
+    if transition.duration <= 0.0 {
+        return 1.0;
+    }
+    (now.saturating_duration_since(transition.started)
+        .as_secs_f64()
+        / transition.duration.max(0.001))
+    .clamp(0.0, 1.0)
+}
+
 unsafe fn render_transition(
     ui: &mut LyricUi,
     lyrics: &Lyrics,
@@ -387,15 +405,10 @@ unsafe fn render_transition(
     transition: Transition,
     now: Instant,
 ) {
-    let raw = (now
-        .saturating_duration_since(transition.started)
-        .as_secs_f64()
-        / TRANSITION_SECONDS.max(0.001))
-    .clamp(0.0, 1.0);
+    let raw = transition_progress(&transition, now);
     let leave_progress = (raw / EXIT_PORTION).clamp(0.0, 1.0);
     let leave = leave_progress * leave_progress * (3.0 - 2.0 * leave_progress);
-    let enter_progress = ((raw - ENTER_DELAY) / (1.0 - ENTER_DELAY)).clamp(0.0, 1.0);
-    let enter = ease_out_cubic(enter_progress);
+    let enter = ease_out_cubic(raw);
 
     if let (Some(slot), Some(content)) = (transition.from_slot, transition.from) {
         render_slot(
@@ -469,7 +482,21 @@ unsafe fn hide_status_label(ui: &mut LyricUi) {
 
 #[cfg(test)]
 mod tests {
-    use super::animation_needed;
+    use super::{animation_needed, transition_duration, TRANSITION_SECONDS};
+    use crate::lyrics::{ActiveContent, LyricLine, Lyrics};
+
+    fn lyrics_with_line_start(start: f64) -> Lyrics {
+        Lyrics {
+            lines: vec![LyricLine {
+                text: "hi".into(),
+                start,
+                end: start + 1.0,
+                words: Vec::new(),
+                backing: None,
+            }],
+            word_synced: false,
+        }
+    }
 
     #[test]
     fn animation_runs_for_playing_lyrics_or_an_unfinished_transition() {
@@ -479,5 +506,31 @@ mod tests {
         assert!(!animation_needed(true, false, false));
         assert!(!animation_needed(false, true, false));
         assert!(!animation_needed(false, false, false));
+    }
+
+    #[test]
+    fn line_transition_finishes_by_its_sung_start() {
+        let lyrics = lyrics_with_line_start(10.0);
+        let target = ActiveContent::Line(0);
+        assert_eq!(
+            transition_duration(target, &lyrics, 9.45),
+            TRANSITION_SECONDS
+        );
+        assert!((transition_duration(target, &lyrics, 9.8) - 0.2).abs() < 1e-9);
+        assert_eq!(transition_duration(target, &lyrics, 10.0), 0.0);
+        assert_eq!(transition_duration(target, &lyrics, 10.5), 0.0);
+    }
+
+    #[test]
+    fn dots_keep_the_full_transition() {
+        let lyrics = lyrics_with_line_start(10.0);
+        let target = ActiveContent::Dots {
+            since: 0.0,
+            until: 9.45,
+        };
+        assert_eq!(
+            transition_duration(target, &lyrics, 0.0),
+            TRANSITION_SECONDS
+        );
     }
 }
