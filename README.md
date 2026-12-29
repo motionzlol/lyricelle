@@ -16,7 +16,8 @@ the song you're playing, lit up word by word. and if your mac doesn't have a tou
 
 ---
 
-## what it is
+<a id="what-it-is" name="what-it-is"></a>
+<img src="docs/readme/what-it-is.svg" alt="what it is" width="100%" />
 
 a small mac app that puts the lyrics of whatever you're listening to on your touch bar. no extra window, no browser tab, no reaching for your phone halfway through a song.
 
@@ -24,27 +25,29 @@ the bar is split into three parts: the album art, track name and artist on the l
 
 when nothing's playing, it shows a placeholder cover and your idle message (default: *nothing playing*).
 
-## on the bar
+<a id="on-the-bar" name="on-the-bar"></a>
+<img src="docs/readme/on-the-bar.svg" alt="on the bar" width="100%" />
 
 - **tap** anywhere to the left of <kbd>✕</kbd> to play or pause
-- **swipe right** for the next track, **swipe left** to go back one
+- **swipe right** for the next track
+- **swipe left** to go back one
 - **tap <kbd>✕</kbd>** to tuck the bar into the control strip as a small <kbd>♪</kbd>
 - **tap <kbd>♪</kbd>** to bring it back out
 
 the bar doesn't care which app is in front. switch windows all you like, it stays where it is. the touch bar also stays lit while a song is playing and goes to sleep when you pause, fold it away or quit.
 
-## what makes it nice
+<a id="what-makes-it-nice" name="what-makes-it-nice"></a>
+<img src="docs/readme/what-makes-it-nice.svg" alt="what makes it nice" width="100%" />
 
-| touch | what it does |
-|:--|:--|
-| **karaoke sweep** | each word brightens the moment it's sung. lines with backing vocals in parentheses get a second lane that runs alongside the main one. |
-| **no squinting** | when a line is too long it slides sideways instead of shrinking, keeping the words big and readable. |
-| **instrumentals** | intros, mid-song breaks and outros become three dots that fill up slowly. |
-| **plays well with everything** | spotify, apple music, youtube in a browser — if it shows up in now playing, lyricelle follows it. |
-| **works offline** | lyrics that have been found are kept on disk, so songs you've played before load without a connection. |
-| **same line in the menu bar** | on macs without a touch bar, the live line sits next to the clock instead. |
+- **karaoke sweep:** each word brightens the moment it's sung. lines with backing vocals in parentheses get a second lane that runs alongside the main one.
+- **no squinting:** when a line is too long it slides sideways instead of shrinking, keeping the words big and readable.
+- **instrumentals:** intros, mid-song breaks and outros become three dots that fill up slowly.
+- **plays well with everything:** spotify, apple music, youtube in a browser. if it shows up in now playing, lyricelle follows it.
+- **works offline:** lyrics that have been found are kept on disk, so songs you've played before load without a connection.
+- **same line in the menu bar:** on macs without a touch bar, the live line sits next to the clock instead.
 
-## no touch bar? no problem
+<a id="menu-bar" name="menu-bar"></a>
+<img src="docs/readme/menu-bar.svg" alt="no touch bar? no problem" width="100%" />
 
 <p align="center">
   <img src="docs/menubar.gif" alt="Lyricelle showing the current lyric line in the macOS menu bar, sweeping word by word next to the clock" width="60%" />
@@ -54,21 +57,20 @@ the bar doesn't care which app is in front. switch windows all you like, it stay
 
 without a touch bar, the menu bar item *is* the lyric line. words you've already passed are lit, the rest are dimmed, and long lines scroll. click it and the <kbd>♪</kbd> menu drops down:
 
-| item | what it does |
-|:--|:--|
-| **show lyricelle** | unfold the bar or bring the menu bar line back |
-| **check for updates…** | ask github if there's a newer version |
-| **display** | pick **menu bar**, **touch bar** or **both**. your choice sticks between launches |
-| **quit lyricelle** | close the app |
+- **show lyricelle:** unfold the bar or bring the menu bar line back
+- **check for updates…:** ask github if there's a newer version
+- **display:** pick **menu bar**, **touch bar** or **both**. your choice sticks between launches
+- **quit lyricelle:** close the app
 
 if your mac has no touch bar, the touch bar options appear greyed out. folding the bar with <kbd>✕</kbd> turns the menu bar item back into a plain <kbd>♪</kbd> until you choose **show lyricelle**.
 
-## install
+<a id="install" name="install"></a>
+<img src="docs/readme/install.svg" alt="install" width="100%" />
 
 **before you start:** you need macOS 11 big sur or later, on apple silicon or intel.
 
-1. download the right build from the [latest release](https://github.com/motionzlol/lyricelle/releases/latest) — `Lyricelle-arm64.zip` for apple silicon, `Lyricelle-intel.zip` for intel — or hit one of the buttons at the top.
-2. unzip the file and drag `Lyricelle.app` into **Applications**.
+1. download the right build from the [latest release](https://github.com/motionzlol/lyricelle/releases/latest) (`Lyricelle-arm64.zip` for apple silicon, `Lyricelle-intel.zip` for intel) or hit one of the buttons at the top
+2. unzip the file and drag `Lyricelle.app` into **Applications**
 3. open it. the very first launch needs your permission:
    - **macOS 13+:** **System Settings → Privacy & Security → Open Anyway**
    - **macOS 11–12:** **System Preferences → Security & Privacy → General → Open Anyway**
@@ -79,7 +81,8 @@ if your mac has no touch bar, the touch bar options appear greyed out. folding t
 > [!IMPORTANT]
 > lyricelle isn't on the mac app store, which is why macOS asks you to confirm the first launch.
 
-## updating
+<a id="updating" name="updating"></a>
+<img src="docs/readme/updating.svg" alt="updating" width="100%" />
 
 lyricelle quietly checks github for a new release at launch. after a successful check it waits 24 hours before checking again. if there's something newer, you'll get a popup with an **open release page** button. you can also look right away via **check for updates…** in the <kbd>♪</kbd> menu.
 
@@ -93,7 +96,8 @@ to update yourself, tick these off:
 > [!WARNING]
 > don't replace the app while the old copy is still running. the running copy keeps going, and you'll still be on the old version until you quit and reopen it.
 
-## if something's off
+<a id="troubleshooting" name="troubleshooting"></a>
+<img src="docs/readme/troubleshooting.svg" alt="if something's off" width="100%" />
 
 <details>
 <summary><b>it says "finding lyrics…"</b></summary>
@@ -147,11 +151,12 @@ you probably replaced the app while the old one was still open. quit lyricelle f
 <details>
 <summary><b>i can't reach the menu to quit</b></summary>
 
-`pkill -TERM -x Lyricelle` in a terminal or activity monitor will quit it as well. avoid force quitting if you can — it can leave the control strip item behind until the touch bar service restarts.
+`pkill -TERM -x Lyricelle` in a terminal or activity monitor will quit it as well. avoid force quitting if you can. it can leave the control strip item behind until the touch bar service restarts.
 
 </details>
 
-## lyrics and privacy
+<a id="lyrics-and-privacy" name="lyrics-and-privacy"></a>
+<img src="docs/readme/lyrics-and-privacy.svg" alt="lyrics and privacy" width="100%" />
 
 lyric sources are two community-run databases: [lrc.red][lrc] first (it has the good word-by-word timing), then [LRCLIB][lrclib] as a backup.[^1] if a song only has line-level timing, lyricelle still gives it a smooth sweep across the line.
 
@@ -166,7 +171,7 @@ found lyrics are stored locally on your mac. lyricelle isn't affiliated with app
 
 <br />
 
-lyricelle is a dependency-free rust app. everything — json, xml, yaml and lrc parsing, touch bar views via the objective-c runtime, https through the system `curl` — lives in this repo with no third-party crates. the internals are written up in [`docs/architecture.md`](docs/architecture.md).
+lyricelle is a dependency-free rust app. everything (json, xml, yaml and lrc parsing, touch bar views via the objective-c runtime, https through the system `curl`) lives in this repo with no third-party crates. the internals are written up in [`docs/architecture.md`](docs/architecture.md).
 
 you'll need the xcode command line tools and a stable rust toolchain:
 
@@ -193,12 +198,10 @@ cargo test --workspace
 
 handy options:
 
-| option | effect |
-|:--|:--|
-| `lyricelle [IDLE_TEXT]` | placeholder text when nothing's playing (default `Nothing playing`) |
-| `--display auto\|menubar\|touchbar\|both` | where lyrics show for this run (default `auto`) |
-| `LYRICELLE_NO_UPDATE_CHECK=1` | skip the background update check |
-| `--help` | full usage and signals |
+- `lyricelle [IDLE_TEXT]` sets the placeholder text when nothing's playing (default `Nothing playing`)
+- `--display auto|menubar|touchbar|both` picks where lyrics show for this run (default `auto`)
+- `LYRICELLE_NO_UPDATE_CHECK=1` skips the background update check
+- `--help` lists the full usage and signals
 
 tested on macOS 26.7 on an intel touch bar macbook pro.
 
