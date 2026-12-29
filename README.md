@@ -55,11 +55,11 @@ To update, quit Lyricelle first, then download the zip for your Mac from the [la
 | Swipe left | Previous track |
 | ✕ | Collapse the bar into the Control Strip |
 | ♪ in the Control Strip | Bring the bar back |
-| ♪ in the menu bar | Show Lyricelle, Display (Menu Bar / Touch Bar / Both), Check for Updates…, Quit Lyricelle |
+| ♪ in the menu bar | Show Lyricelle, Check for Updates…, Display (Menu Bar / Touch Bar / Both), Quit Lyricelle |
 
 When lyrics are shown in the menu bar (no Touch Bar, or `--display menubar` or `both`), the menu bar item displays the current lyric line with the sung part highlighted instead of **♪**. Pressing ✕ on the Touch Bar or sending `SIGUSR2` folds it back to **♪**; **Show Lyricelle** brings the line back. Pick **Display** in the menu to switch between Menu Bar, Touch Bar, and Both live; the choice is saved for next launch. On a Mac without a Touch Bar the Touch Bar and Both choices are disabled.
 
-While Lyricelle is running, a **♪** icon appears in the menu bar. Its menu has **Show Lyricelle**, **Check for Updates…**, and **Quit Lyricelle**. If you cannot use the menu, `pkill -TERM -x Lyricelle` or Activity Monitor also quits it. Avoid force-quitting, which can leave the Control Strip item behind until the Touch Bar service restarts.
+While Lyricelle is running, a **♪** icon appears in the menu bar. Its menu has **Show Lyricelle**, **Check for Updates…**, **Display**, and **Quit Lyricelle**. If you cannot use the menu, `pkill -TERM -x Lyricelle` or Activity Monitor also quits it. Avoid force-quitting, which can leave the Control Strip item behind until the Touch Bar service restarts.
 
 ## How lyrics work
 

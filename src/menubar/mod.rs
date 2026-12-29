@@ -89,6 +89,14 @@ unsafe fn add_display_submenu(menu: Id, target: Id) {
     if submenu.is_null() {
         return;
     }
+    // Auto-enabling overrides setEnabled: on the display items.
+    msg!(
+        (),
+        (objc::Bool),
+        submenu,
+        c"setAutoenablesItems:",
+        c_bool(false)
+    );
     let choices = [
         (TAG_MENUBAR, MENU_MENUBAR),
         (TAG_TOUCHBAR, MENU_TOUCHBAR),

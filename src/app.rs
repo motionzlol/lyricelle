@@ -79,7 +79,7 @@ pub(crate) unsafe fn run(config: Config) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn delegate() -> Id {
+fn delegate() -> Id {
     DELEGATE.load(Ordering::Acquire)
 }
 

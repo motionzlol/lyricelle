@@ -377,6 +377,23 @@ pub(crate) fn minimize() {
     }
 }
 
+/// Hides the bar and its Control Strip button while keeping the views around,
+/// so the display can switch away from the Touch Bar and back without
+/// rebuilding it.
+pub(crate) fn suspend() {
+    let was_presented = PRESENTED.swap(false, Ordering::Relaxed);
+    update_awake();
+    if let Some(s) = state() {
+        if was_presented {
+            s.api.minimize(s.bar);
+        }
+        if TRAY_REGISTERED.load(Ordering::Relaxed) {
+            s.api.remove_tray_item(s.strip_item);
+        }
+        s.api.set_strip_presence(s.strip_identifier, false);
+    }
+}
+
 /// Removes the modal bar and the Control Strip item. Idempotent.
 pub(crate) fn dismiss() {
     PRESENTED.store(false, Ordering::Relaxed);

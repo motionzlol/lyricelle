@@ -140,15 +140,15 @@ crates/adapter/            separate cdylib loaded by /usr/bin/perl
 - **`display.rs`** resolves `--display auto|menubar|touchbar|both` against
   Touch Bar availability (`touchbar::available()` probes the backlight
   backend) and keeps the active outputs. A requested Touch Bar with no
-  hardware, or a failed `touchbar::install`, falls back to the menu bar. It
-  fans timing, track, lyric status, refresh, and present/minimize calls out to
-  whichever displays are active; duration is kept here for lyric lookup, and
-  the latest track, timing sample, and lyric status are snapshotted so
-  `select()` (the menu bar Display submenu) can install/enable an output and
-  replay current state into it at runtime. Turning the Touch Bar off calls
-  `touchbar::dismiss()`; turning it back on installs it again and replays the
-  snapshot. The chosen mode is saved with `settings::save_display`.
-  `resolve` and `effective_choice` are pure and unit-tested.
+  hardware, or a failed `touchbar::install`, falls back to the menu bar. When
+  the Mac has a Touch Bar it is installed at launch even if the menu bar mode
+  is active, then parked with `touchbar::suspend()`; both outputs stay wired
+  to playback state, so `select()` (the menu bar Display submenu) only calls
+  `touchbar::present()` / `suspend()` and `menubar::lyrics::set_enabled` /
+  `set_presented` — nothing is rebuilt or replayed on a switch. `tick` fans
+  timing, track, and lyric status out to both; duration is kept here for lyric
+  lookup. The chosen mode is saved with `settings::save_display`. `resolve`
+  and `effective_choice` are pure and unit-tested.
 - **`settings.rs`** reads and writes the display mode picked from the menu bar
   as a `display=` line in `~/Library/Application Support/lyricelle/settings`.
   `--display` on the command line overrides it for that run. Parsing is pure
@@ -246,10 +246,11 @@ bundle, at `liblyricelle_adapter.dylib` next to a development binary, or at
    with Show Lyricelle, Display, Check for Updates…, Quit Lyricelle), then
    resolves the display choice (`--display`, else the saved setting, else
    `auto`) and calls `display::start` with it and the status button.
-   `display::start` resolves the outputs, installs the Touch Bar UI when it is
-   active (falling back to the menu bar on failure), installs the menu bar
-   lyric renderer always and enables it when active, updates the Display menu
-   checkmarks, and presents the Touch Bar. It then schedules a 0.1 s repeating
+   `display::start` resolves the outputs, installs the Touch Bar UI whenever
+   this Mac has one (falling back to the menu bar on failure) and presents or
+   suspends it per the resolved mode, installs the menu bar lyric renderer
+   always and enables it when active, and updates the Display menu checkmarks.
+   It then schedules a 0.1 s repeating
    main timer in common run-loop modes and starts the now-playing helper. A
    helper start failure is logged and non-fatal. The 60 fps lyric timer is
    created lazily by `set_lyric_timer_running` only while
@@ -655,10 +656,12 @@ spans 924–996 pt.
 tooltip "Lyricelle") with an `NSMenu` containing:
 
 - **Show Lyricelle** → `showBar:` → `display::present()`
-- **Display** submenu (Menu Bar / Touch Bar / Both, item tags 0/1/2) →
-  `selectDisplay:` → `display::select(choice)`
 - **Check for Updates…** → `checkForUpdates:` → `update::spawn_manual_check()`
-- **Quit Lyricelle** → `quitApp:` → `-[NSApplication terminate:]`
+- separator, then the **Display** submenu (Menu Bar / Touch Bar / Both, item
+  tags 0/1/2, auto-enabling off) → `selectDisplay:` →
+  `display::select(choice)`
+- separator, then **Quit Lyricelle** → `quitApp:` →
+  `-[NSApplication terminate:]`
 
 The menu items target the app delegate. The status item is created before
 `display::start` and retained for the life of the process (the system removes
@@ -672,17 +675,21 @@ way to quit an `LSUIElement` app (and the only route to a manual update check
 outside the terminal).
 
 When the menu bar is an active lyric display (`--display menubar` or `both`,
-or any mode on a Mac without a Touch Bar), `menubar/lyrics.rs` sets the status
-button's `attributedTitle` instead of the plain `♪` title. The menu stays
-attached. It composes an `NSAttributedString` from the current line: the sung
-prefix in `labelColor`, the rest in `secondaryLabelColor`, or a dim status
-string while loading/failed. Long lines are windowed around the sweep head
-using prefix widths measured with `sizeWithAttributes:` (the same fixed 62%
-focus fraction as the Touch Bar), capped at 220 pt. `visible_range` is pure
-and unit-tested. The renderer holds its own playback clock anchor so
-`touchbar/` stays untouched, redraws at most every 33 ms from the 60 fps timer,
-and shows `♪` when idle, paused-collapsed (`SIGUSR2`/✕), or between lines.
-Backing vocals and the scrolling dots are not shown in the menu bar.
+or any mode on a Mac without a Touch Bar), `menubar/lyrics.rs` draws the
+current line into an image for the status button; the menu stays attached.
+The symbol `♪` and status text (`Finding lyrics…`, etc.) use an attributed
+title in `labelColor` / `secondaryLabelColor` equivalents chosen from the
+button's effective appearance (dark or light), which is re-checked each draw.
+For a lyric line, the full line is rasterized once per line and appearance
+into dim and bright `CGImage`s, then each frame blits clipped slices of both
+into a reusable max-width `CGBitmapContext` and sets the result as the button
+image. Long lines scroll smoothly around the sweep head using prefix widths
+measured with `sizeWithAttributes:` (the same 62% focus fraction as the Touch
+Bar), capped at 220 pt; `window_geometry` is pure and unit-tested. The renderer
+holds its own playback clock anchor so `touchbar/` stays untouched, updates at
+most every 33 ms from the 60 fps timer (status item updates are the expensive
+part), and shows `♪` when idle, paused/collapsed (`SIGUSR2`/✕), or between
+lines. Backing vocals and the scrolling dots are not shown in the menu bar.
 
 ## Signals
 
