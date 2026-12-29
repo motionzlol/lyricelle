@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 212" width="1200" height="212" role="img" aria-label="install in three steps">
+<rect x="0" y="0" width="384" height="212" rx="20" fill="#0e0e10" stroke="#26262a"/>
+<g transform="translate(26, 26)"><path d="M18 3 v20 M10 15 l8 8 8 -8" fill="none" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/><path d="M4 25 v6 h28 v-6" fill="none" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></g>
+<text x="26" y="102" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="24" font-weight="600" fill="#ffffff" letter-spacing="-0.3">download</text>
+<text x="26" y="136" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="400" fill="#a1a1a6">grab the zip for your mac from the</text>
+<text x="26" y="159" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="400" fill="#a1a1a6">latest release, or use the buttons up top</text>
+<rect x="408" y="0" width="384" height="212" rx="20" fill="#0e0e10" stroke="#26262a"/>
+<g transform="translate(434, 26)"><path d="M3 8 h11 l4 5 h15 v16 H3 z" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linejoin="round"/></g>
+<text x="434" y="102" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="24" font-weight="600" fill="#ffffff" letter-spacing="-0.3">drag it in</text>
+<text x="434" y="136" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="400" fill="#a1a1a6">unzip it and move Lyricelle.app</text>
+<text x="434" y="159" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="400" fill="#a1a1a6">into your Applications folder</text>
+<rect x="816" y="0" width="384" height="212" rx="20" fill="#0e0e10" stroke="#26262a"/>
+<g transform="translate(842, 26)"><circle cx="18" cy="18" r="14" fill="none" stroke="#ffffff" stroke-width="2.2"/><path d="M11 18 l5 5 9 -10" fill="none" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></g>
+<text x="842" y="102" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="24" font-weight="600" fill="#ffffff" letter-spacing="-0.3">open &amp; allow</text>
+<text x="842" y="136" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="400" fill="#a1a1a6">if macOS asks, allow it once under</text>
+<text x="842" y="159" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="400" fill="#a1a1a6">Privacy &amp; Security → Open Anyway</text>
+</svg>
