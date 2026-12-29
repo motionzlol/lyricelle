@@ -3,6 +3,7 @@
 use std::ffi::c_int;
 use std::io::{self, Read};
 use std::ptr;
+use std::sync::mpsc::Sender;
 
 use crate::mediaremote::media_remote;
 
@@ -67,11 +68,12 @@ unsafe fn dispatch_command(command: PlaybackCommand) {
     }
 }
 
-/// Reads single-byte playback commands from stdin until EOF.
-pub(super) fn spawn_command_reader() {
+/// Reads single-byte playback commands from stdin until EOF. `wake` is
+/// notified after each command so the poll loop can sample right away.
+pub(super) fn spawn_command_reader(wake: Sender<()>) {
     let spawned = std::thread::Builder::new()
         .name("adapter-commands".to_owned())
-        .spawn(|| {
+        .spawn(move || {
             let stdin = io::stdin();
             let mut input = stdin.lock();
             let mut buffer = [0u8; 32];
@@ -84,6 +86,7 @@ pub(super) fn spawn_command_reader() {
                                 unsafe {
                                     dispatch_command(command);
                                 }
+                                let _ = wake.send(());
                             }
                         }
                     }

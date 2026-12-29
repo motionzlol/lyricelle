@@ -71,6 +71,10 @@ pub(super) struct Timing {
     pub(super) rate: f64,
 }
 
+/// How far before a track change was noticed a fresh timestamp may sit.
+/// MediaRemote updates can land a poll later than the actual track switch.
+const TRACK_CHANGE_SLACK_SECONDS: f64 = 1.5;
+
 #[derive(Clone, Copy, Debug)]
 struct Anchor {
     raw: RawTiming,
@@ -78,11 +82,21 @@ struct Anchor {
     sampled_at: Instant,
 }
 
+/// Remembers the old track's tuple and the time the change was noticed so
+/// stale timing carried over from the previous track is not trusted.
+#[derive(Clone, Copy, Debug)]
+struct TrackChangeGuard {
+    changed_unix: Option<f64>,
+    previous_raw: Option<RawTiming>,
+}
+
 /// Keeps one trajectory for an unchanged MediaRemote timing tuple and
 /// re-anchors whenever the player reports a new elapsed/rate/timestamp pair.
 #[derive(Debug, Default)]
 pub(super) struct TimingTracker {
     anchor: Option<Anchor>,
+    last_raw: Option<RawTiming>,
+    reset_guard: Option<TrackChangeGuard>,
 }
 
 impl TimingTracker {
@@ -90,12 +104,22 @@ impl TimingTracker {
         Self::default()
     }
 
-    pub(super) fn reset(&mut self) {
+    /// Clears the anchor when the track changes.
+    pub(super) fn reset_after_track_change(&mut self) {
         self.anchor = None;
+        self.reset_guard = Some(TrackChangeGuard {
+            changed_unix: None,
+            previous_raw: self.last_raw,
+        });
     }
 
     pub(super) fn observe(&mut self, observation: TimingObservation, now: Instant) -> Timing {
         let raw = observation.raw;
+        if let Some(guard) = self.reset_guard.as_mut() {
+            if guard.changed_unix.is_none() {
+                guard.changed_unix = observation.sampled_unix;
+            }
+        }
         let anchor = match self.anchor {
             Some(mut anchor) if anchor.raw.same_identity(&raw) => {
                 // Duration can arrive or change without moving the clock.
@@ -104,12 +128,42 @@ impl TimingTracker {
                 anchor
             }
             _ => {
-                let elapsed_at_sample = match (observation.sampled_unix, raw.timestamp) {
-                    (Some(sampled_unix), Some(timestamp)) => {
-                        raw.elapsed + (sampled_unix - timestamp) * raw.rate
+                let (stale_raw, stale_timestamp) = self
+                    .reset_guard
+                    .as_ref()
+                    .map(|guard| {
+                        let stale_raw = guard
+                            .previous_raw
+                            .is_some_and(|previous| previous.same_identity(&raw));
+                        let stale_timestamp = match (guard.changed_unix, raw.timestamp) {
+                            (Some(changed), Some(timestamp)) => {
+                                timestamp + TRACK_CHANGE_SLACK_SECONDS < changed
+                            }
+                            _ => false,
+                        };
+                        (stale_raw, stale_timestamp)
+                    })
+                    .unwrap_or((false, false));
+                let elapsed_at_sample = if stale_raw {
+                    // New metadata arrived before MediaRemote updated its
+                    // timing; the old track's tuple would hold a bogus anchor
+                    // until the user paused, so start the new track from zero.
+                    0.0
+                } else if stale_timestamp {
+                    // The elapsed value belongs to the new track but the
+                    // timestamp is left over from before the change.
+                    raw.elapsed
+                } else {
+                    match (observation.sampled_unix, raw.timestamp) {
+                        (Some(sampled_unix), Some(timestamp)) => {
+                            raw.elapsed + (sampled_unix - timestamp) * raw.rate
+                        }
+                        _ => raw.elapsed,
                     }
-                    _ => raw.elapsed,
                 };
+                if !stale_raw && !stale_timestamp {
+                    self.reset_guard = None;
+                }
                 let anchor = Anchor {
                     raw,
                     elapsed_at_sample,
@@ -120,6 +174,7 @@ impl TimingTracker {
             }
         };
 
+        self.last_raw = Some(raw);
         let age = now
             .saturating_duration_since(anchor.sampled_at)
             .as_secs_f64();
@@ -395,7 +450,7 @@ mod tests {
     }
 
     #[test]
-    fn reset_starts_new_anchor_for_identical_raw_zero() {
+    fn track_change_starts_new_anchor_for_identical_raw_zero() {
         let start = Instant::now();
         let mut tracker = TimingTracker::new();
         observe(&mut tracker, raw(0.0, 0.0, 1.0, None), start, None, start);
@@ -403,7 +458,7 @@ mod tests {
         let timing = observe(&mut tracker, raw(0.0, 0.0, 1.0, None), later, None, later);
         assert!((timing.elapsed - 10.0).abs() < 1e-9);
 
-        tracker.reset();
+        tracker.reset_after_track_change();
         let timing = observe(&mut tracker, raw(0.0, 0.0, 1.0, None), later, None, later);
         assert_eq!(timing.elapsed, 0.0);
     }
@@ -449,6 +504,59 @@ mod tests {
             start,
         );
         assert_eq!(timing, Timing::default());
+    }
+
+    #[test]
+    fn stale_tuple_after_track_change_starts_from_zero() {
+        let start = Instant::now();
+        let mut tracker = TimingTracker::new();
+        let old = raw(42.0, 200.0, 1.0, Some(1000.0));
+        let timing = observe(&mut tracker, old, start, Some(1005.0), start);
+        assert_eq!(timing.elapsed, 47.0);
+
+        // Skip: metadata changes but MediaRemote still reports the old tuple.
+        let skipped = start + Duration::from_millis(100);
+        tracker.reset_after_track_change();
+        let timing = observe(&mut tracker, old, skipped, Some(1005.1), skipped);
+        assert_eq!(timing.elapsed, 0.0);
+
+        let later = skipped + Duration::from_millis(400);
+        let timing = observe(&mut tracker, old, later, Some(1005.5), later);
+        assert!((timing.elapsed - 0.4).abs() < 1e-9);
+    }
+
+    #[test]
+    fn stale_timestamp_after_track_change_is_ignored() {
+        let start = Instant::now();
+        let mut tracker = TimingTracker::new();
+        let old = raw(42.0, 200.0, 1.0, Some(1000.0));
+        observe(&mut tracker, old, start, Some(1005.0), start);
+
+        tracker.reset_after_track_change();
+        // New elapsed (0) but timestamp is still the old track's.
+        let carried = raw(0.0, 220.0, 1.0, Some(1000.0));
+        let timing = observe(
+            &mut tracker,
+            carried,
+            start + Duration::from_millis(100),
+            Some(1005.1),
+            start + Duration::from_millis(100),
+        );
+        assert_eq!(timing.elapsed, 0.0);
+
+        let later = start + Duration::from_millis(600);
+        let timing = observe(&mut tracker, carried, later, Some(1005.6), later);
+        assert!((timing.elapsed - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn fresh_timestamp_after_track_change_extrapolates_normally() {
+        let start = Instant::now();
+        let mut tracker = TimingTracker::new();
+        tracker.reset_after_track_change();
+        let fresh = raw(0.0, 220.0, 1.0, Some(1999.5));
+        let timing = observe(&mut tracker, fresh, start, Some(2000.0), start);
+        assert!((timing.elapsed - 0.5).abs() < 1e-9);
     }
 
     #[test]

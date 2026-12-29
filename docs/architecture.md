@@ -202,15 +202,21 @@ The loader loads the dylib with `DynaLoader::dl_load_file`, installs the exporte
 3. Compares metadata (title/artist/album/artwork) and track identity
    (title/artist). It writes a metadata frame only when metadata changes and
    resets the tracker only on a title/artist change, so album or artwork
-   enrichment does not move the playback clock. After any metadata frame write
-   finishes, it computes timing from the monotonic tracker, stamps the shared
-   monotonic capture instant, and writes a timing frame on every 500 ms poll.
-   The periodic frame keeps playback on one monotonic trajectory and lets a
-   delayed or stale first anchor self-correct on the next poll.
+   enrichment does not move the playback clock. `reset_after_track_change`
+   remembers the old tuple and change time: if MediaRemote carries the old
+   track's timing (identical tuple or a timestamp from before the change)
+   together with the new metadata, the tracker starts the new track at zero
+   instead of anchoring on the stale tuple, which otherwise persisted until
+   the user paused. After any metadata frame write finishes, it computes timing
+   from the monotonic tracker, stamps the shared monotonic capture instant, and
+   writes a timing frame on every poll.
 4. A second thread reads single-byte playback commands from stdin and calls
    `MRMediaRemoteSendCommand` for `P` (previous), `T` (toggle play/pause), and
    `N` (next). `MRMediaRemoteSendCommand` returns a Boolean; failures are
-   logged and otherwise ignored.
+   logged and otherwise ignored. After each command it pings the poll loop over
+   an mpsc channel, which wakes the loop immediately and polls at 100 ms for a
+   1.2 s settle window, so the new track or rate reaches the app quickly instead
+   of waiting out the 500 ms poll interval.
 
 Frame formats (little-endian):
 
@@ -331,9 +337,9 @@ computed. The reader measures how long the frame spent in transit;
 `touchbar::set_playback_timing` back-dates the receipt instant by that transit
 before storing the local `TimeAnchor`, so artwork transfer, pipe latency,
 reader scheduling, and waiting up to one 0.1 s main-loop tick do not delay the
-clock. Timing frames are sent on every 500 ms poll, keeping unchanged
-MediaRemote tuples on one monotonic trajectory and replacing stale or delayed
-anchors automatically. Locally the app computes
+clock. Timing frames are sent on every poll (500 ms normally, 100 ms for a
+short window after playback commands), keeping unchanged MediaRemote tuples on
+one monotonic trajectory and replacing stale or delayed anchors automatically. Locally the app computes
 
 ```text
 elapsed_now = clamp(elapsed + rate * seconds_since_anchor, 0, duration)
