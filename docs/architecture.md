@@ -198,7 +198,11 @@ The loader loads the dylib with `DynaLoader::dl_load_file`, installs the exporte
    `kMRMediaRemoteNowPlayingInfoTimestamp` (MediaRemote otherwise keeps
    returning the track-start position for the whole song) and advances an
    unchanged tuple monotonically, so wall-clock steps and missing timestamps do
-   not disturb steady playback.
+   not disturb steady playback. While a tuple is unchanged, the anchored
+   elapsed is compared with the wall-clock value from the tuple: small
+   differences (0.1–3 s) nudge the anchor so a small error does not stick for
+   the rest of the track, while larger jumps are treated as wall-clock steps
+   and ignored.
 3. Compares metadata (title/artist/album/artwork) and track identity
    (title/artist). It writes a metadata frame only when metadata changes and
    resets the tracker only on a title/artist change, so album or artwork
@@ -233,8 +237,10 @@ when `elapsed` was computed, so timing updates never re-send artwork. In
 `now_playing/mod.rs`, a reader thread runs `read_message` (from `frames.rs`) in
 a loop, dispatches on the 8-byte magic, validates sizes/values, subtracts
 `captured_monotonic_ns` from its own `CLOCK_UPTIME_RAW` receipt instant to get
-the frame's transit time, stores the newest `Track` and `TimingSample` in
-separate pending slots, and drops them if the helper exits.
+the frame's transit time, stages a new `Track` until the same poll's timing
+frame arrives, and commits the `Track` and `TimingSample` together into one
+pending `PendingUpdate`, so a track is never paired with the previous poll's
+timing. Everything is dropped if the helper exits.
 `now_playing::stop` closes the pipe, kills, and reaps the child on normal
 termination.
 
@@ -339,7 +345,9 @@ before storing the local `TimeAnchor`, so artwork transfer, pipe latency,
 reader scheduling, and waiting up to one 0.1 s main-loop tick do not delay the
 clock. Timing frames are sent on every poll (500 ms normally, 100 ms for a
 short window after playback commands), keeping unchanged MediaRemote tuples on
-one monotonic trajectory and replacing stale or delayed anchors automatically. Locally the app computes
+one monotonic trajectory and replacing stale or delayed anchors automatically
+(small persistent anchor errors are nudged back toward the tuple's wall-clock
+value). Locally the app computes
 
 ```text
 elapsed_now = clamp(elapsed + rate * seconds_since_anchor, 0, duration)

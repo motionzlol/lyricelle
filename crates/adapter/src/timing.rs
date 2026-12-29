@@ -74,6 +74,12 @@ pub(super) struct Timing {
 /// How far before a track change was noticed a fresh timestamp may sit.
 /// MediaRemote updates can land a poll later than the actual track switch.
 const TRACK_CHANGE_SLACK_SECONDS: f64 = 1.5;
+/// An unchanged tuple's anchor is nudged toward the wall-clock value when it
+/// is off by more than this, so a small anchor error does not stick for the
+/// rest of the track.
+const DRIFT_CORRECTION_THRESHOLD: f64 = 0.1;
+/// Bigger differences are treated as wall-clock steps, not anchor errors.
+const DRIFT_CORRECTION_LIMIT: f64 = 3.0;
 
 #[derive(Clone, Copy, Debug)]
 struct Anchor {
@@ -124,6 +130,26 @@ impl TimingTracker {
             Some(mut anchor) if anchor.raw.same_identity(&raw) => {
                 // Duration can arrive or change without moving the clock.
                 anchor.raw = raw;
+                if self.reset_guard.is_none() {
+                    if let (Some(sampled_unix), Some(timestamp)) =
+                        (observation.sampled_unix, raw.timestamp)
+                    {
+                        let expected = raw.elapsed + (sampled_unix - timestamp) * raw.rate;
+                        let age = observation
+                            .sampled_at
+                            .saturating_duration_since(anchor.sampled_at)
+                            .as_secs_f64();
+                        let anchored = anchor.elapsed_at_sample + anchor.raw.rate * age;
+                        let drift = expected - anchored;
+                        if drift.is_finite()
+                            && drift.abs() > DRIFT_CORRECTION_THRESHOLD
+                            && drift.abs() <= DRIFT_CORRECTION_LIMIT
+                        {
+                            anchor.elapsed_at_sample = expected;
+                            anchor.sampled_at = observation.sampled_at;
+                        }
+                    }
+                }
                 self.anchor = Some(anchor);
                 anchor
             }
@@ -547,6 +573,23 @@ mod tests {
         let later = start + Duration::from_millis(600);
         let timing = observe(&mut tracker, carried, later, Some(1005.6), later);
         assert!((timing.elapsed - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn small_anchor_error_on_unchanged_tuple_self_corrects() {
+        let start = Instant::now();
+        let mut tracker = TimingTracker::new();
+        let tuple = raw(10.0, 200.0, 1.0, Some(1000.0));
+        observe(&mut tracker, tuple, start, Some(1005.0), start);
+
+        // Wall clock says 16.5 while the anchor extrapolates 15.5.
+        let later = start + Duration::from_millis(500);
+        let timing = observe(&mut tracker, tuple, later, Some(1006.5), later);
+        assert!((timing.elapsed - 16.5).abs() < 1e-9);
+
+        let after = later + Duration::from_millis(500);
+        let timing = observe(&mut tracker, tuple, after, Some(1007.0), after);
+        assert!((timing.elapsed - 17.0).abs() < 1e-9);
     }
 
     #[test]

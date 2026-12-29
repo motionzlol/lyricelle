@@ -98,8 +98,8 @@ pub(crate) struct Track {
 }
 
 static HELPER: Mutex<Option<Helper>> = Mutex::new(None);
-static PENDING_TRACK: Mutex<Option<Track>> = Mutex::new(None);
-static PENDING_TIMING: Mutex<Option<TimingSample>> = Mutex::new(None);
+/// Paired metadata + timing from the newest completed adapter poll.
+static PENDING: Mutex<Option<PendingUpdate>> = Mutex::new(None);
 
 /// Starts the now-playing helper and its reader thread, replacing any previous
 /// helper.
@@ -144,12 +144,10 @@ pub(crate) fn start() -> Result<(), String> {
     Ok(())
 }
 
-/// Takes the newest metadata and timing frames that arrived since the last call.
+/// Takes the newest paired metadata and timing frames that arrived since the
+/// last call.
 pub(crate) fn take_update() -> PendingUpdate {
-    PendingUpdate {
-        track: lock_or_recover(&PENDING_TRACK).take(),
-        timing: lock_or_recover(&PENDING_TIMING).take(),
-    }
+    lock_or_recover(&PENDING).take().unwrap_or_default()
 }
 
 /// Forwards a playback command to the helper. Returns `false` when the helper
@@ -175,8 +173,7 @@ pub(crate) fn stop() {
         let _ = helper.child.wait();
     }
 
-    *lock_or_recover(&PENDING_TRACK) = None;
-    *lock_or_recover(&PENDING_TIMING) = None;
+    *lock_or_recover(&PENDING) = None;
 }
 
 /// Finds the adapter next to a development binary or inside the app bundle.
@@ -212,20 +209,29 @@ fn transit_duration(captured_ns: u64, received_ns: u64) -> Duration {
 }
 
 fn read_loop(mut stdout: impl Read) {
+    // Metadata frames are held until the poll's timing frame arrives, so a
+    // new track is never published with the previous poll's timing.
+    let mut staged_track: Option<Track> = None;
     loop {
         match read_message(&mut stdout) {
             Ok(Some(Incoming::Track(track))) => {
-                *lock_or_recover(&PENDING_TRACK) = Some(track);
+                staged_track = Some(track);
             }
             Ok(Some(Incoming::Timing(frame))) => {
                 let observed_at = Instant::now();
                 let received_ns = monotonic_ns();
                 let transit = transit_duration(frame.captured_monotonic_ns, received_ns);
-                *lock_or_recover(&PENDING_TIMING) = Some(TimingSample {
+                let sample = TimingSample {
                     timing: frame.timing,
                     observed_at,
                     transit,
-                });
+                };
+                let mut guard = lock_or_recover(&PENDING);
+                let pending = guard.get_or_insert_with(PendingUpdate::default);
+                if let Some(track) = staged_track.take() {
+                    pending.track = Some(track);
+                }
+                pending.timing = Some(sample);
             }
             Ok(None) => break,
             Err(error) => {
@@ -238,8 +244,46 @@ fn read_loop(mut stdout: impl Read) {
 
 #[cfg(test)]
 mod tests {
-    use super::{monotonic_ns, transit_duration};
+    use super::{monotonic_ns, read_loop, take_update, transit_duration, PENDING};
+    use crate::sync::lock_or_recover;
+    use std::io::Cursor;
     use std::time::Duration;
+
+    fn track_frame(title: &str) -> Vec<u8> {
+        let mut frame = b"LYRICE01".to_vec();
+        for length in [title.len() as u32, 0, 0, 0] {
+            frame.extend_from_slice(&length.to_le_bytes());
+        }
+        frame.extend_from_slice(title.as_bytes());
+        frame
+    }
+
+    fn timing_frame(elapsed: f64, captured_ns: u64) -> Vec<u8> {
+        let mut frame = b"LYRITM02".to_vec();
+        for value in [elapsed, 200.0, 1.0] {
+            frame.extend_from_slice(&value.to_le_bytes());
+        }
+        frame.extend_from_slice(&captured_ns.to_le_bytes());
+        frame
+    }
+
+    #[test]
+    fn metadata_is_published_only_with_the_same_polls_timing() {
+        *lock_or_recover(&PENDING) = None;
+        let mut stream = track_frame("Old");
+        stream.extend_from_slice(&timing_frame(1.0, monotonic_ns()));
+        // A metadata frame with no timing frame after it stays staged.
+        stream.extend_from_slice(&track_frame("Dangling"));
+        read_loop(Cursor::new(stream));
+
+        let update = take_update();
+        assert_eq!(update.track.unwrap().title, "Old");
+        assert_eq!(update.timing.unwrap().timing.elapsed, 1.0);
+
+        let empty = take_update();
+        assert!(empty.track.is_none());
+        assert!(empty.timing.is_none());
+    }
 
     #[test]
     fn measures_and_saturates_frame_transit() {
