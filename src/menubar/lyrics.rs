@@ -22,6 +22,8 @@ const MAX_WIDTH: f64 = 220.0;
 const HORIZONTAL_FOCUS: f64 = 0.62;
 // width of the soft edge fade on scrolled lines
 const SCROLL_FADE: f64 = 14.0;
+// soft edge where the bright sweep fill meets the dim text
+const SWEEP_FEATHER: f64 = 8.0;
 // kCGBlendModeDestinationIn
 const BLEND_DESTINATION_IN: i32 = 22;
 // a bit of room top/bottom so glyph edges don't clip
@@ -73,6 +75,8 @@ extern "C" {
     fn CGContextRestoreGState(context: CGContextRef);
     fn CGContextSetAlpha(context: CGContextRef, alpha: f64);
     fn CGContextSetBlendMode(context: CGContextRef, mode: i32);
+    fn CGContextBeginTransparencyLayer(context: CGContextRef, auxiliary_info: *mut c_void);
+    fn CGContextEndTransparencyLayer(context: CGContextRef);
     fn CGContextDrawLinearGradient(
         context: CGContextRef,
         gradient: CGGradientRef,
@@ -658,7 +662,7 @@ unsafe fn render_line_image(
     if geometry.bright_x > 0.0 {
         CGContextSaveGState(cg);
         CGContextClipToRect(cg, objc::rect(0.0, 0.0, geometry.bright_x, height));
-        CGContextDrawImage(cg, full_rect, line.bright_image);
+        draw_sweep_fill(cg, geometry, line.bright_image, full_rect, height);
         CGContextRestoreGState(cg);
     }
     CGContextRestoreGState(cg);
@@ -697,6 +701,58 @@ unsafe fn render_line_image(
     msg!((), (Id), ui.button, c"setImage:", image);
     release_object(image);
     true
+}
+
+// (feather start, feather end) x range at the front of the bright fill
+fn sweep_feather(geometry: &LineGeometry) -> Option<(f64, f64)> {
+    if geometry.bright_x <= 0.0 || geometry.bright_x >= geometry.visible_width {
+        return None;
+    }
+    let start = (geometry.bright_x - SWEEP_FEATHER).max(0.0);
+    (geometry.bright_x - start > 0.5).then_some((start, geometry.bright_x))
+}
+
+// draw the bright sweep slice, fading its leading edge into the dim text
+unsafe fn draw_sweep_fill(
+    cg: CGContextRef,
+    geometry: &LineGeometry,
+    image: CGImageRef,
+    rect: objc::CGRect,
+    height: f64,
+) {
+    let Some((start, end)) = sweep_feather(geometry) else {
+        CGContextDrawImage(cg, rect, image);
+        return;
+    };
+    let space = CGColorSpaceCreateDeviceRGB();
+    if space.is_null() {
+        CGContextDrawImage(cg, rect, image);
+        return;
+    }
+    let colors = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0];
+    let locations = [0.0, 1.0];
+    let gradient =
+        CGGradientCreateWithColorComponents(space, colors.as_ptr(), locations.as_ptr(), 2);
+    if gradient.is_null() {
+        CGColorSpaceRelease(space);
+        CGContextDrawImage(cg, rect, image);
+        return;
+    }
+    // separate layer so destinationIn only masks the bright slice, not the dim text under it
+    CGContextBeginTransparencyLayer(cg, ptr::null_mut());
+    CGContextDrawImage(cg, rect, image);
+    CGContextClipToRect(cg, objc::rect(start, 0.0, end - start, height));
+    CGContextSetBlendMode(cg, BLEND_DESTINATION_IN);
+    CGContextDrawLinearGradient(
+        cg,
+        gradient,
+        objc::CGPoint { x: start, y: 0.0 },
+        objc::CGPoint { x: end, y: 0.0 },
+        0,
+    );
+    CGContextEndTransparencyLayer(cg);
+    CGGradientRelease(gradient);
+    CGColorSpaceRelease(space);
 }
 
 // (fade left, fade right) for a line scrolled inside the visible window
@@ -970,8 +1026,8 @@ fn width_at(prefix: &[f64], position: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        line_animation, schedule_frame, scroll_fades, window_geometry, LineGeometry, LINE_ANIMATE,
-        LINE_RISE, REDRAW_INTERVAL,
+        line_animation, schedule_frame, scroll_fades, sweep_feather, window_geometry, LineGeometry,
+        LINE_ANIMATE, LINE_RISE, REDRAW_INTERVAL, SWEEP_FEATHER,
     };
     use std::time::{Duration, Instant};
 
@@ -1066,6 +1122,33 @@ mod tests {
             bright_x: 0.0,
         };
         assert_eq!(scroll_fades(&tiny_right, 300.4), (true, false));
+    }
+
+    #[test]
+    fn sweep_feather_only_softens_a_mid_line_head() {
+        let short = prefix(10, 10.0);
+
+        let start = window_geometry(&short, 0.0, 220.0);
+        assert_eq!(sweep_feather(&start), None);
+
+        let mid = window_geometry(&short, 5.0, 220.0);
+        assert_eq!(sweep_feather(&mid), Some((50.0 - SWEEP_FEATHER, 50.0)));
+
+        let done = window_geometry(&short, 10.0, 220.0);
+        assert_eq!(sweep_feather(&done), None);
+
+        // head closer to the left edge than the feather width
+        let early = window_geometry(&short, 0.5, 220.0);
+        assert_eq!(sweep_feather(&early), Some((0.0, 5.0)));
+
+        // long line fully scrolled to the end: head at the right edge, no feather
+        let long = prefix(60, 10.0);
+        let end = window_geometry(&long, 60.0, 220.0);
+        assert_eq!(sweep_feather(&end), None);
+        let rolling = window_geometry(&long, 30.0, 220.0);
+        let (start, end) = sweep_feather(&rolling).unwrap();
+        assert!((end - rolling.bright_x).abs() < 1e-9);
+        assert!((end - start - SWEEP_FEATHER).abs() < 1e-9);
     }
 
     #[test]

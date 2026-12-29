@@ -716,8 +716,9 @@ measured with `sizeWithAttributes:` (the same 62% focus fraction as the Touch
 Bar), capped at 220 pt; `window_geometry` is pure and unit-tested. The renderer
 holds its own playback clock anchor so `touchbar/` stays untouched, updates at
 most every 21 ms (48 fps) from the 60 fps timer (status item updates are the
-expensive part), fades whichever edge of a scrolled line is cut off, and slides
-a new line up while fading it in over 180 ms. It shows `♪` when idle,
+expensive part), fades whichever edge of a scrolled line is cut off, feathers
+the leading edge of the bright sweep fill into the dim text, and slides a new
+line up while fading it in over 180 ms. It shows `♪` when idle,
 paused/collapsed (`SIGUSR2`/✕), or between lines. Backing vocals and the
 scrolling dots are not shown in the menu bar.
 
