@@ -19,35 +19,25 @@ the song you're playing, lit up word by word. and if your mac doesn't have a tou
 <a id="what-it-is" name="what-it-is"></a>
 <img src="docs/readme/what-it-is.svg" alt="what it is" width="100%" />
 
-a small mac app that puts the lyrics of whatever you're listening to on your touch bar. no extra window, no browser tab, no reaching for your phone halfway through a song.
+a small mac app that puts the lyrics of whatever you're listening to right in front of you, on the touch bar or in the menu bar. no extra window, no browser tab, no reaching for your phone halfway through a song.
 
-the bar is split into three parts: the album art, track name and artist on the left, the live lyric line in the middle, and the playback clock plus a close button on the right.
+<p align="center">
+  <img src="docs/readme/modes.svg" alt="Two cards: on the touch bar, cover, title and artist sit on the left, the live lyric line in the middle and the clock plus close button on the right; in the menu bar, the live line sits next to the clock" width="100%" />
+</p>
 
-when nothing's playing, it shows a placeholder cover and your idle message (default: *nothing playing*).
+when nothing's playing, you get a placeholder cover and your idle message (default: *nothing playing*).
 
 <a id="on-the-bar" name="on-the-bar"></a>
 <img src="docs/readme/on-the-bar.svg" alt="on the bar" width="100%" />
 
-- **tap** anywhere to the left of <kbd>✕</kbd> to play or pause
-- **swipe right** for the next track
-- **swipe left** to go back one
-- **tap <kbd>✕</kbd>** to tuck the bar into the control strip as a small <kbd>♪</kbd>
-- **tap <kbd>♪</kbd>** to bring it back out
+<p align="center">
+  <img src="docs/readme/controls.svg" alt="Touch bar gestures: tap to play or pause, swipe right for next track, swipe left for previous track, tap the x to fold into the control strip, tap the note to bring the bar back" width="100%" />
+</p>
 
-the bar doesn't care which app is in front. switch windows all you like, it stays where it is. the touch bar also stays lit while a song is playing and goes to sleep when you pause, fold it away or quit.
-
-<a id="what-makes-it-nice" name="what-makes-it-nice"></a>
-<img src="docs/readme/what-makes-it-nice.svg" alt="what makes it nice" width="100%" />
-
-- **karaoke sweep:** each word brightens the moment it's sung. lines with backing vocals in parentheses get a second lane that runs alongside the main one.
-- **no squinting:** when a line is too long it slides sideways instead of shrinking, keeping the words big and readable.
-- **instrumentals:** intros, mid-song breaks and outros become three dots that fill up slowly.
-- **plays well with everything:** spotify, apple music, youtube in a browser. if it shows up in now playing, lyricelle follows it.
-- **works offline:** once lyrics have loaded for a song, they're saved on your mac, so replaying it later works without a connection.
-- **same line in the menu bar:** on macs without a touch bar, the live line sits next to the clock instead.
+the whole bar is a play button except for <kbd>✕</kbd>. switch apps all you like, it stays where it is. the touch bar also stays lit while a song is playing and goes to sleep when you pause, fold it away or quit.
 
 <a id="menu-bar" name="menu-bar"></a>
-<img src="docs/readme/menu-bar.svg" alt="no touch bar? no problem" width="100%" />
+<img src="docs/readme/menu-bar.svg" alt="menu bar mode" width="100%" />
 
 <p align="center">
   <img src="docs/menubar.gif" alt="Lyricelle showing the current lyric line in the macOS menu bar, sweeping word by word next to the clock" width="60%" />
@@ -55,7 +45,7 @@ the bar doesn't care which app is in front. switch windows all you like, it stay
   <sub>the live line, sweeping right beside the clock</sub>
 </p>
 
-without a touch bar, the menu bar item *is* the lyric line. words you've already passed are lit, the rest are dimmed, and long lines scroll. click it and the <kbd>♪</kbd> menu drops down:
+without a touch bar, the menu bar item *is* the lyric line. words you've already passed are lit, the rest are dimmed, and long lines scroll. click it and the menu drops down:
 
 - **show lyricelle:** unfold the bar or bring the menu bar line back
 - **check for updates…:** ask github if there's a newer version
@@ -64,16 +54,21 @@ without a touch bar, the menu bar item *is* the lyric line. words you've already
 
 on macs without a touch bar the touch bar options appear greyed out. if lyrics show in both places, folding the bar with <kbd>✕</kbd> turns the menu bar line back into a plain <kbd>♪</kbd> until you choose **show lyricelle**.
 
+<a id="what-makes-it-nice" name="what-makes-it-nice"></a>
+<img src="docs/readme/what-makes-it-nice.svg" alt="what makes it nice" width="100%" />
+
+<p align="center">
+  <img src="docs/readme/features.svg" alt="Six feature cards: word by word lyrics light up as they're sung and backing vocals get their own lane; long lines glide sideways instead of shrinking; intros and outros fill three dots; works with any music app in now playing; loaded lyrics are saved for offline replays; the touch bar stays lit while a song plays" width="100%" />
+</p>
+
 <a id="install" name="install"></a>
 <img src="docs/readme/install.svg" alt="install" width="100%" />
 
-**before you start:** you need macOS 11 big sur or later, on apple silicon or intel.
+<p align="center">
+  <img src="docs/readme/steps.svg" alt="Install in three steps: download the zip for your mac from the latest release, unzip it and move Lyricelle.app into Applications, then open it and allow it under Privacy and Security, Open Anyway" width="100%" />
+</p>
 
-1. download the right build from the [latest release](https://github.com/motionzlol/lyricelle/releases/latest) (`Lyricelle-arm64.zip` for apple silicon, `Lyricelle-intel.zip` for intel) or hit one of the buttons at the top
-2. unzip the file and drag `Lyricelle.app` into **Applications**
-3. open it. the very first launch needs your permission:
-   - **macOS 13+:** **System Settings → Privacy & Security → Open Anyway**
-   - **macOS 11–12:** **System Preferences → Security & Privacy → General → Open Anyway**
+**before you start:** you need macOS 11 big sur or later, on apple silicon or intel. on macOS 11 or 12, the setting in step three lives under **System Preferences → Security & Privacy → General → Open Anyway**.
 
 > [!NOTE]
 > every song needs an internet connection the first time lyricelle looks it up. once found, the lyrics are saved and work offline from then on.

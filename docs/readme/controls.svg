@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 196" width="1200" height="196" role="img" aria-label="touch bar gestures">
+<rect x="0" y="0" width="224" height="196" rx="20" fill="#0e0e10" stroke="#26262a"/>
+<g transform="translate(94, 30)"><circle cx="18" cy="18" r="14" fill="none" stroke="#ffffff" stroke-width="2"/><path d="M15 11 l11 7 -11 7 z" fill="#ffffff"/></g>
+<text x="112" y="118" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="21" font-weight="600" fill="#ffffff" text-anchor="middle">tap</text>
+<text x="112" y="146" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="400" fill="#a1a1a6" text-anchor="middle">play or pause</text>
+<rect x="244" y="0" width="224" height="196" rx="20" fill="#0e0e10" stroke="#26262a"/>
+<g transform="translate(338, 30)"><path d="M4 18 h28 M22 8 l10 10 -10 10" fill="none" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></g>
+<text x="356" y="118" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="21" font-weight="600" fill="#ffffff" text-anchor="middle">swipe right</text>
+<text x="356" y="146" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="400" fill="#a1a1a6" text-anchor="middle">next track</text>
+<rect x="488" y="0" width="224" height="196" rx="20" fill="#0e0e10" stroke="#26262a"/>
+<g transform="translate(582, 30)"><path d="M32 18 H4 M14 8 l-10 10 10 10" fill="none" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></g>
+<text x="600" y="118" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="21" font-weight="600" fill="#ffffff" text-anchor="middle">swipe left</text>
+<text x="600" y="146" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="400" fill="#a1a1a6" text-anchor="middle">previous track</text>
+<rect x="732" y="0" width="224" height="196" rx="20" fill="#0e0e10" stroke="#26262a"/>
+<g transform="translate(826, 30)"><path d="M9 9 l18 18 M27 9 l-18 18" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round"/></g>
+<text x="844" y="118" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="21" font-weight="600" fill="#ffffff" text-anchor="middle">tap ✕</text>
+<text x="844" y="146" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="400" fill="#a1a1a6" text-anchor="middle">fold into the</text>
+<text x="844" y="167" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="400" fill="#a1a1a6" text-anchor="middle">control strip</text>
+<rect x="976" y="0" width="224" height="196" rx="20" fill="#0e0e10" stroke="#26262a"/>
+<g transform="translate(1070, 30)"><circle cx="12" cy="27" r="5" fill="#ffffff"/><path d="M17 27 V7" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round"/><path d="M17 7 c6 0 11 3 11 9" fill="none" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round"/></g>
+<text x="1088" y="118" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="21" font-weight="600" fill="#ffffff" text-anchor="middle">tap ♪</text>
+<text x="1088" y="146" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="400" fill="#a1a1a6" text-anchor="middle">bring the bar</text>
+<text x="1088" y="167" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="400" fill="#a1a1a6" text-anchor="middle">back</text>
+</svg>
