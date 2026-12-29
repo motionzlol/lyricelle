@@ -313,12 +313,29 @@ mod tests {
     }
 
     #[test]
-    fn negative_offset_moves_lyrics_later() {
-        let lrc = "[offset:-250]\n[00:10.00]Hello\n[00:12.00]Bye\n";
+    fn offset_clamps_timestamps_at_zero() {
+        let lrc = "[offset:11000]\n[00:10.00]Hello\n[00:12.00]Bye\n";
         let lyrics = parse_lrc(lrc).unwrap();
-        assert_eq!(lyrics.lines[0].start, 10.25);
-        assert_eq!(lyrics.lines[0].end, 12.25);
-        assert_eq!(lyrics.lines[1].start, 12.25);
+        assert_eq!(lyrics.lines[0].start, 0.0);
+        assert_eq!(lyrics.lines[1].start, 1.0);
+    }
+
+    #[test]
+    fn final_word_tail_uses_previous_word_duration_and_caps_at_next_line() {
+        let long_previous = "[00:10.00]<00:10.00>Hello <00:12.00>world\n[00:20.00]Next\n";
+        let lyrics = parse_lrc(long_previous).unwrap();
+        assert_eq!(lyrics.lines[0].words[1].end, 14.0);
+        assert_eq!(lyrics.lines[0].end, 14.0);
+
+        let capped = "[00:10.00]<00:10.00>Hello <00:12.00>world\n[00:13.50]Next\n";
+        let lyrics = parse_lrc(capped).unwrap();
+        assert_eq!(lyrics.lines[0].words[1].end, 13.5);
+        assert_eq!(lyrics.lines[0].end, 13.5);
+
+        let single = "[00:10.00]<00:10.00>Hello\n[00:20.00]Next\n";
+        let lyrics = parse_lrc(single).unwrap();
+        assert_eq!(lyrics.lines[0].words[0].end, 10.5);
+        assert_eq!(lyrics.lines[0].end, 10.5);
     }
 
     #[test]

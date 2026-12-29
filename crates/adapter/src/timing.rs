@@ -77,6 +77,8 @@ const DRIFT_CORRECTION_LIMIT: f64 = 3.0;
 const STALE_TIMESTAMP_OVERFLOW_SECONDS: f64 = 2.0;
 // how far a changed tuple can sit from the old trajectory and still be the same track
 const CONTINUITY_TOLERANCE: f64 = 0.05;
+// a jump to a playing position this close to zero looks like a new track starting
+const TRACK_START_TOLERANCE: f64 = 1.0;
 
 #[derive(Clone, Copy, Debug)]
 struct Anchor {
@@ -99,6 +101,7 @@ pub(super) struct TimingTracker {
     anchor: Option<Anchor>,
     last_raw: Option<RawTiming>,
     previous_raw: Option<RawTiming>,
+    previous_sampled_unix: Option<f64>,
     last_jumped: bool,
     last_sampled_unix: Option<f64>,
     reset_guard: Option<TrackChangeGuard>,
@@ -114,14 +117,14 @@ impl TimingTracker {
         self.anchor = None;
         // if the last tuple jumped, it was already the next track's timing
         // showing up early; the tuple before it is the stale one to guard
-        let guard_raw = if self.last_jumped {
-            self.previous_raw
+        let (guard_raw, guard_sampled_unix) = if self.last_jumped {
+            (self.previous_raw, self.previous_sampled_unix)
         } else {
-            self.last_raw
+            (self.last_raw, self.last_sampled_unix)
         };
         self.reset_guard = guard_raw.map(|previous_raw| TrackChangeGuard {
             previous_raw,
-            sampled_unix: self.last_sampled_unix,
+            sampled_unix: guard_sampled_unix,
         });
         self.last_jumped = false;
     }
@@ -216,13 +219,17 @@ impl TimingTracker {
             }
         };
 
-        if self
+        if let Some(previous) = self
             .last_raw
-            .is_some_and(|previous| !previous.same_identity(&raw))
+            .filter(|previous| !previous.same_identity(&raw))
         {
-            let previous = self.last_raw.expect("checked above");
-            self.previous_raw = Some(previous);
-            self.last_jumped = !follows_previous(&previous, &raw);
+            // keep the pre-jump baseline across the whole run of early
+            // next-track tuples, not just the first one
+            if !self.last_jumped {
+                self.previous_raw = Some(previous);
+                self.previous_sampled_unix = self.last_sampled_unix;
+                self.last_jumped = jumped_to_track_start(&previous, &raw);
+            }
         }
         if fresh_after_change {
             // this tuple belongs to the track we just switched to, not the
@@ -250,6 +257,11 @@ fn follows_previous(previous: &RawTiming, next: &RawTiming) -> bool {
     };
     let expected = previous.elapsed + (next_ts - previous_ts) * previous.rate;
     (next.elapsed - expected).abs() <= CONTINUITY_TOLERANCE
+}
+
+// a seek or pause changes the tuple without jumping back to a track start
+fn jumped_to_track_start(previous: &RawTiming, next: &RawTiming) -> bool {
+    !follows_previous(previous, next) && next.rate > 0.0 && next.elapsed <= TRACK_START_TOLERANCE
 }
 
 fn sanitize_non_negative(value: f64) -> f64 {
@@ -733,6 +745,50 @@ mod tests {
         tracker.reset_after_track_change();
         let skipped = start + Duration::from_secs(30);
         let timing = observe(&mut tracker, second, skipped, Some(1035.2), skipped);
+        assert_eq!(timing.elapsed, 0.0);
+    }
+
+    #[test]
+    fn multiple_early_timing_updates_before_metadata_keep_elapsed() {
+        let start = Instant::now();
+        let mut tracker = TimingTracker::new();
+        let old = raw(12.0, 200.0, 1.0, Some(1000.0));
+        observe(&mut tracker, old, start, Some(1005.0), start);
+
+        let first = raw(0.0, 220.0, 1.0, Some(1005.5));
+        let first_at = start + Duration::from_secs(1);
+        let timing = observe(&mut tracker, first, first_at, Some(1006.0), first_at);
+        assert!((timing.elapsed - 0.5).abs() < 1e-9);
+
+        let second = raw(1.0, 220.0, 1.0, Some(1006.5));
+        let second_at = start + Duration::from_secs(2);
+        observe(&mut tracker, second, second_at, Some(1007.0), second_at);
+
+        tracker.reset_after_track_change();
+        let reset_at = start + Duration::from_millis(2100);
+        let timing = observe(&mut tracker, second, reset_at, Some(1007.1), reset_at);
+        assert!((timing.elapsed - 1.6).abs() < 1e-9);
+    }
+
+    #[test]
+    fn seek_before_skip_guards_the_carried_seek_tuple() {
+        let start = Instant::now();
+        let mut tracker = TimingTracker::new();
+        let playing = raw(10.0, 300.0, 1.0, Some(1000.0));
+        observe(&mut tracker, playing, start, Some(1005.0), start);
+
+        let paused = raw(15.0, 300.0, 0.0, Some(1005.0));
+        let paused_at = start + Duration::from_millis(100);
+        observe(&mut tracker, paused, paused_at, Some(1005.1), paused_at);
+
+        let seeked = raw(60.0, 300.0, 0.0, Some(1006.0));
+        let seek_at = start + Duration::from_secs(1);
+        let timing = observe(&mut tracker, seeked, seek_at, Some(1006.1), seek_at);
+        assert_eq!(timing.elapsed, 60.0);
+
+        tracker.reset_after_track_change();
+        let skipped = start + Duration::from_millis(1100);
+        let timing = observe(&mut tracker, seeked, skipped, Some(1006.2), skipped);
         assert_eq!(timing.elapsed, 0.0);
     }
 
