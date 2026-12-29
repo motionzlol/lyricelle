@@ -1,7 +1,5 @@
 <div align="center">
 
-<img src="docs/banner.svg" alt="Lyricelle: word-by-word lyrics for the MacBook Touch Bar" width="100%" />
-
 **karaoke-style lyrics on your macbook's touch bar. and in the menu bar when you don't have one.**
 
 <img src="docs/touchbar.gif" alt="Lyricelle showing John Wayne by Cigarettes After Sex on a MacBook Touch Bar, with the current lyric line sweeping word by word" width="100%" />
