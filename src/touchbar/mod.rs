@@ -92,8 +92,6 @@ const LYRIC_RIGHT_GAP: f64 = 8.0;
 const LYRIC_RIGHT: f64 = TIME_LABEL_X - LYRIC_RIGHT_GAP;
 const LYRIC_X: f64 = NOW_TEXT_X + NOW_TEXT_MAX_WIDTH + LYRIC_GAP;
 const LYRIC_WIDTH: f64 = LYRIC_RIGHT - LYRIC_X;
-// Advances the lyric clock to offset Touch Bar render/scanout latency.
-const LYRIC_SWEEP_LEAD_SECONDS: f64 = 0.28;
 
 const ARTIST_TEXT_WHITE: f64 = 0.66;
 const IDLE_TEXT_WHITE: f64 = 0.62;
@@ -188,6 +186,11 @@ pub(crate) fn needs_lyric_animation() -> bool {
         .as_ref()
         .is_some_and(|anchor| anchor.timing.rate.is_finite() && anchor.timing.rate > 0.0);
     lyrics::needs_animation(playing && elapsed.is_some())
+}
+
+// quick probe: does this mac have a touch bar
+pub(crate) fn available() -> bool {
+    backlight::is_available()
 }
 
 /// Builds and registers the Touch Bar UI.
@@ -290,11 +293,7 @@ pub(crate) fn refresh_lyrics() {
     }
     let now = Instant::now();
     let (elapsed, duration) = clock_state(now);
-    lyrics::refresh(
-        elapsed.map(|seconds| seconds + LYRIC_SWEEP_LEAD_SECONDS),
-        duration,
-        now,
-    );
+    lyrics::refresh(elapsed, duration, now);
 }
 
 /// Re-renders the elapsed/total time label when its text changes.
@@ -369,6 +368,21 @@ pub(crate) fn minimize() {
     if let Some(s) = state() {
         s.api.minimize(s.bar);
         s.api.set_strip_presence(s.strip_identifier, true);
+    }
+}
+
+// hide bar + control strip item but keep views, so switching back doesn't rebuild
+pub(crate) fn suspend() {
+    let was_presented = PRESENTED.swap(false, Ordering::Relaxed);
+    update_awake();
+    if let Some(s) = state() {
+        if was_presented {
+            s.api.minimize(s.bar);
+        }
+        if TRAY_REGISTERED.load(Ordering::Relaxed) {
+            s.api.remove_tray_item(s.strip_item);
+        }
+        s.api.set_strip_presence(s.strip_identifier, false);
     }
 }
 

@@ -82,6 +82,11 @@ extern "C" {
     ) -> i32;
 }
 
+// probe touch bar support, drop the guard right away
+pub(super) fn is_available() -> bool {
+    Backlight::open().is_some()
+}
+
 /// An open backlight guard, whichever backend this Mac provides.
 pub(super) enum Backlight {
     Dfr(DfrBrightness),

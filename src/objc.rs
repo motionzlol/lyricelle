@@ -111,6 +111,7 @@ extern "C" {
 
 extern "C" {
     pub(crate) static NSFontAttributeName: Id;
+    pub(crate) static NSForegroundColorAttributeName: Id;
 }
 
 extern "C" {

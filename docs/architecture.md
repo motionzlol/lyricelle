@@ -13,9 +13,15 @@ Dependencies point downward only:
 ```text
 main.rs
   ├── config.rs             pure CLI parsing and usage text
+  ├── settings.rs           tiny saved display-mode file
   ├── app.rs                AppKit lifecycle, delegate callbacks and actions, main timer, on-demand 60 fps lyric timer
+  │     ├── display.rs      display mode, output routing and live switching for the Touch Bar and menu bar
   │     ├── signals.rs      POSIX signal flags (no AppKit knowledge)
   │     ├── sync.rs         mutex locking that tolerates poisoned locks
+  │     ├── menubar/
+  │     │     ├── mod.rs        status item and menu
+  │     │     ├── alerts.rs     update-check alerts
+  │     │     └── lyrics.rs     menu bar lyric line renderer and window math
   │     ├── now_playing/
   │     │     ├── mod.rs        helper process lifecycle, pending slots, commands
   │     │     └── frames.rs     metadata/timing frame parser
@@ -54,7 +60,6 @@ main.rs
   │                 ├── lane.rs     lane measurement, clip/marquee math, sweep drawing
   │                 └── dots.rs     instrumental break geometry and brightness sweep
   ├── objc.rs               raw runtime, AppKit, strings, geometry
-  ├── menubar.rs            menu bar status item and update alert UI (outside the Touch Bar)
   └── (lyrics uses only std + the system curl binary; no third-party crates)
 
 crates/adapter/            separate cdylib loaded by /usr/bin/perl
@@ -130,11 +135,33 @@ crates/adapter/            separate cdylib loaded by /usr/bin/perl
   60 fps lyric animation tick (`onLyricTick:`, added to the main run loop's
   common modes while running so tracking cannot pause it). `swipe_command`
   maps a horizontal translation to a media command and is unit-tested.
-- **`menubar.rs`** builds the app-level AppKit chrome outside the Touch Bar:
-  the `♪` `NSStatusItem` + `NSMenu` and the `NSAlert` used for update notices.
-  It exports `install_status_item(target)` and `show_pending_notice()`; the
-  delegate actions stay in `app.rs`. Alerts are guarded so a nested main-loop
-  tick cannot re-enter `runModal`, and notices queue in `update.rs`.
+  Lifecycle callbacks delegate to `display::start`, `display::tick`,
+  `display::present`, `display::minimize`, and `display::shutdown`.
+- **`display.rs`** resolves `--display auto|menubar|touchbar|both` against
+  Touch Bar availability (`touchbar::available()` probes the backlight
+  backend) and keeps the active outputs. A requested Touch Bar with no
+  hardware, or a failed `touchbar::install`, falls back to the menu bar. When
+  the Mac has a Touch Bar it is installed at launch even if the menu bar mode
+  is active, then parked with `touchbar::suspend()`; both outputs stay wired
+  to playback state, so `select()` (the menu bar Display submenu) only calls
+  `touchbar::present()` / `suspend()` and `menubar::lyrics::set_enabled` /
+  `set_presented` — nothing is rebuilt or replayed on a switch. `tick` fans
+  timing, track, and lyric status out to both; duration is kept here for lyric
+  lookup. The chosen mode is saved with `settings::save_display`. `resolve`
+  and `effective_choice` are pure and unit-tested.
+- **`settings.rs`** reads and writes the display mode picked from the menu bar
+  as a `display=` line in `~/Library/Application Support/lyricelle/settings`.
+  `--display` on the command line overrides it for that run. Parsing is pure
+  and unit-tested.
+- **`menubar/`** builds the app-level AppKit chrome outside the Touch Bar:
+  `mod.rs` owns the `♪` `NSStatusItem` + `NSMenu` and exports
+  `install_status_item(target) -> button` plus
+  `set_display_menu_state(choice, has_touchbar)`; `alerts.rs` owns the
+  `NSAlert` used for update notices and `show_pending_notice()`; `lyrics.rs`
+  renders the lyric line into the status button's attributed title when the
+  menu bar is an active output. The delegate actions stay in `app.rs`. Alerts
+  are guarded so a nested main-loop tick cannot re-enter `runModal`, and
+  notices queue in `update.rs`.
 - **`signals.rs`** is tiny on purpose: the C signal handler only sets atomics.
   AppKit work always happens later on the main thread.
 - **`config.rs`** is pure Rust and unit-tested; no Cocoa is initialized in tests.
@@ -163,27 +190,43 @@ The loader loads the dylib with `DynaLoader::dl_load_file`, installs the exporte
    condition-variable mailbox. `deliver` accepts only the active generation, so
    a slow callback from a query that already timed out is discarded rather than
    resolved against a later query, and waits up to 2 s. On timeout the stream
-   loop keeps its previous snapshot and retries on the next 500 ms poll instead
-   of emitting an empty track. Timing fields are read first and stamped with
+   loop keeps its previous snapshot instead of emitting an empty track and
+   retries quickly inside the 100 ms settle window rather than adding a full
+   500 ms poll interval. The stream starts inside that fast-poll window too so
+   the first state arrives promptly. Timing fields are read first and stamped with
    the shared monotonic clock (`CLOCK_UPTIME_RAW`) and wall clock before the
    artwork copy. `TimingTracker` anchors a new
    `(elapsed, rate, timestamp)` tuple from
    `kMRMediaRemoteNowPlayingInfoTimestamp` (MediaRemote otherwise keeps
    returning the track-start position for the whole song) and advances an
    unchanged tuple monotonically, so wall-clock steps and missing timestamps do
-   not disturb steady playback.
+   not disturb steady playback. A computed elapsed that overshoots the track
+   duration by more than 2 s marks the timestamp as stale and falls back to
+   MediaRemote's elapsed value. While a tuple is unchanged, the anchored
+   elapsed is compared with the wall-clock value from the tuple: small
+   differences (0.1–3 s) nudge the anchor so a small error does not stick for
+   the rest of the track, while larger jumps are treated as wall-clock steps
+   and ignored.
 3. Compares metadata (title/artist/album/artwork) and track identity
    (title/artist). It writes a metadata frame only when metadata changes and
-   resets the tracker only on a title/artist change, so album or artwork
-   enrichment does not move the playback clock. After any metadata frame write
-   finishes, it computes timing from the monotonic tracker, stamps the shared
-   monotonic capture instant, and writes a timing frame on every 500 ms poll.
-   The periodic frame keeps playback on one monotonic trajectory and lets a
-   delayed or stale first anchor self-correct on the next poll.
+   resets the tracker only on a title/artist change after the first poll, so
+   album or artwork enrichment does not move the playback clock and joining a
+   song mid-way at launch keeps its legitimate timestamp. `reset_after_track_change`
+   remembers the ended track's tuple: if MediaRemote carries the old timing
+   (identical tuple, or a timestamp same/earlier than the ended track's)
+   together with the new metadata, the tracker starts the new track at zero
+   instead of anchoring on the stale tuple, which otherwise persisted until
+   the user paused. comparing timestamps rather than change-detection time
+   means a poll that notices the switch late still keeps a fresh timestamp. After any metadata frame write finishes, it computes timing
+   from the monotonic tracker, stamps the shared monotonic capture instant, and
+   writes a timing frame on every poll.
 4. A second thread reads single-byte playback commands from stdin and calls
    `MRMediaRemoteSendCommand` for `P` (previous), `T` (toggle play/pause), and
    `N` (next). `MRMediaRemoteSendCommand` returns a Boolean; failures are
-   logged and otherwise ignored.
+   logged and otherwise ignored. After each command it pings the poll loop over
+   an mpsc channel, which wakes the loop immediately and polls at 100 ms for a
+   1.2 s settle window, so the new track or rate reaches the app quickly instead
+   of waiting out the 500 ms poll interval.
 
 Frame formats (little-endian):
 
@@ -200,8 +243,10 @@ when `elapsed` was computed, so timing updates never re-send artwork. In
 `now_playing/mod.rs`, a reader thread runs `read_message` (from `frames.rs`) in
 a loop, dispatches on the 8-byte magic, validates sizes/values, subtracts
 `captured_monotonic_ns` from its own `CLOCK_UPTIME_RAW` receipt instant to get
-the frame's transit time, stores the newest `Track` and `TimingSample` in
-separate pending slots, and drops them if the helper exits.
+the frame's transit time, stages a new `Track` until the same poll's timing
+frame arrives, and commits the `Track` and `TimingSample` together into one
+pending `PendingUpdate`, so a track is never paired with the previous poll's
+timing. Everything is dropped if the helper exits.
 `now_playing::stop` closes the pipe, kills, and reaps the child on normal
 termination.
 
@@ -215,16 +260,21 @@ bundle, at `liblyricelle_adapter.dylib` next to a development binary, or at
    `"Nothing playing"`).
 2. `app::run` installs signal handlers, creates an accessory `NSApplication`,
    and registers a runtime-built Objective-C delegate class.
-3. `applicationDidFinishLaunching:` asks `touchbar` to install the UI (the
-   initial state is the idle placeholder), calls `menubar::install_status_item`
-   to create the menu bar status item (`♪` with Show Lyricelle, Check for
-   Updates…, Quit Lyricelle), schedules a 0.1 s repeating main timer in common
-   run-loop modes, presents the bar, and
-   starts the now-playing helper. A helper start failure is logged and
-   non-fatal. The 60 fps lyric timer is created lazily by
-   `set_lyric_timer_running` only while `touchbar::needs_lyric_animation()`
-   reports work (playing lyrics or an unfinished slide/fade transition), and
-   is invalidated when paused, static, or collapsed.
+3. `applicationDidFinishLaunching:` installs the menu bar status item (`♪`
+   with Show Lyricelle, Check for Updates…, Display, Quit Lyricelle), then
+   resolves the display choice (`--display`, else the saved setting, else
+   `auto`) and calls `display::start` with it and the status button.
+   `display::start` resolves the outputs, installs the Touch Bar UI whenever
+   this Mac has one (falling back to the menu bar on failure) and presents or
+   suspends it per the resolved mode, installs the menu bar lyric renderer
+   always and enables it when active, and updates the Display menu checkmarks.
+   It then schedules a 0.1 s repeating
+   main timer in common run-loop modes and starts the now-playing helper. A
+   helper start failure is logged and non-fatal. The 60 fps lyric timer is
+   created lazily by `set_lyric_timer_running` only while
+   `display::needs_lyric_animation()` reports work (playing lyrics or an
+   unfinished slide/fade transition), and is invalidated when paused, static,
+   or collapsed.
 4. The bar stays up across app switches because it is presented with
    `presentSystemModalTouchBar:placement:systemTrayItemIdentifier:` using
    placement `1` (the expanded, system-modal bar).
@@ -239,23 +289,24 @@ bundle, at `liblyricelle_adapter.dylib` next to a development binary, or at
 6. Quitting is available from the menu bar **Quit Lyricelle** item
    (`quitApp:`), and `SIGINT`, `SIGTERM`, or `SIGHUP` set the stop flag. Both
    call `-[NSApplication terminate:]`, which runs `applicationWillTerminate:`;
-   `touchbar::dismiss()` calls `dismissSystemModalTouchBar:`, clears Control
-   Strip presence, removes the tray item, and resets the lyric views;
+   `display::shutdown()` calls `touchbar::dismiss()` (which calls
+   `dismissSystemModalTouchBar:`, clears Control Strip presence, removes the
+   tray item, and resets the lyric views) and drops the active-output state;
    `lyrics::stop()` invalidates pending lookups and retry state; and
    `now_playing::stop()` kills the helper. The status item is retained for the
    life of the process and disappears when the app exits. These are idempotent
    and are called again after the event loop returns as a safety net.
 
-On each 0.1 s tick, `onMainLoopTick:` handles signals, takes any pending timing
-and track updates, pushes them into `touchbar::set_playback_timing` /
-`touchbar::set_now_playing`, starts or reuses a lyric lookup for a new track,
-takes a finished lyric result if any, calls `lyrics::maybe_retry()` to retry a
-transient failure once its backoff has elapsed, calls
-`touchbar::refresh_playback_time`, starts or stops the 60 fps lyric timer,
-calls `menubar::show_pending_notice()` to show a queued update-check notice as
-an NSAlert (unless one is already open), and otherwise lets the run loop idle.
-`onLyricTick:` calls `touchbar::refresh_lyrics` while the timer is running. All
-AppKit work stays on the main thread.
+On each 0.1 s tick, `onMainLoopTick:` handles signals, calls `display::tick`,
+starts or stops the 60 fps lyric timer from `display::needs_lyric_animation()`,
+and calls `menubar::show_pending_notice()` to show a queued update-check
+notice as an NSAlert (unless one is already open). `display::tick` takes any
+pending timing and track updates, pushes them to the active displays, starts or
+reuses a lyric lookup for a new track, takes a finished lyric result if any,
+calls `lyrics::maybe_retry()` to retry a transient failure once its backoff has
+elapsed, and calls `touchbar::refresh_playback_time` when the Touch Bar is
+active. `onLyricTick:` calls `display::refresh_lyrics` while the timer is
+running. All AppKit work stays on the main thread.
 
 ## Keeping the Touch Bar awake
 
@@ -298,9 +349,11 @@ computed. The reader measures how long the frame spent in transit;
 `touchbar::set_playback_timing` back-dates the receipt instant by that transit
 before storing the local `TimeAnchor`, so artwork transfer, pipe latency,
 reader scheduling, and waiting up to one 0.1 s main-loop tick do not delay the
-clock. Timing frames are sent on every 500 ms poll, keeping unchanged
-MediaRemote tuples on one monotonic trajectory and replacing stale or delayed
-anchors automatically. Locally the app computes
+clock. Timing frames are sent on every poll (500 ms normally, 100 ms for a
+short window after playback commands), keeping unchanged MediaRemote tuples on
+one monotonic trajectory and replacing stale or delayed anchors automatically
+(small persistent anchor errors are nudged back toward the tuple's wall-clock
+value). Locally the app computes
 
 ```text
 elapsed_now = clamp(elapsed + rate * seconds_since_anchor, 0, duration)
@@ -450,9 +503,8 @@ fractional character index: linear across each word, gliding through gaps and
 spaces, resting at the line end. `BackingVocal::sweep_position(elapsed)` runs
 the same math over the backing words, so the backing lane has an independent
 sweep head. `touchbar::refresh_lyrics` runs at 60 fps while the on-demand timer
-is active, adds `LYRIC_SWEEP_LEAD_SECONDS` (0.28 s) to the extrapolated
-playback position to offset Touch Bar render/scanout latency, and passes the
-track duration for the dot-outro decision. Because the wipe uses proportional
+is active, passes the extrapolated playback position straight to the sweep
+(no lead offset), and passes the track duration for the dot-outro decision. Because the wipe uses proportional
 glyph widths, `touchbar/lyrics/lane.rs` measures the pixel width of every
 character prefix when a line is loaded. Each lane's bright label lives inside
 its own layer-backed clip view whose width is `text_x + head_px + 5 pt`,
@@ -619,28 +671,52 @@ spans 924–996 pt.
 
 ## Menu bar item
 
-`menubar.rs` installs an `NSStatusItem` (`♪`, `NSVariableStatusItemLength`,
+`menubar/mod.rs` installs an `NSStatusItem` (`♪`, `NSVariableStatusItemLength`,
 tooltip "Lyricelle") with an `NSMenu` containing:
 
-- **Show Lyricelle** → `showBar:` → `touchbar::present()`
+- **Show Lyricelle** → `showBar:` → `display::present()`
 - **Check for Updates…** → `checkForUpdates:` → `update::spawn_manual_check()`
-- **Quit Lyricelle** → `quitApp:` → `-[NSApplication terminate:]`
+- separator, then the **Display** submenu (Menu Bar / Touch Bar / Both, item
+  tags 0/1/2, auto-enabling off) → `selectDisplay:` →
+  `display::select(choice)`
+- separator, then **Quit Lyricelle** → `quitApp:` →
+  `-[NSApplication terminate:]`
 
-The menu items target the app delegate. The status item is created after the
-Touch Bar installs and retained for the life of the process (the system removes
-it when the app exits). `menubar::show_pending_notice` skips while an alert is
-open so nested main-loop ticks cannot stack modal alerts; notices stay queued in
+The menu items target the app delegate. The status item is created before
+`display::start` and retained for the life of the process (the system removes
+it when the app exits). `menubar::set_display_menu_state` sets the radio
+checkmark on the active mode and disables Touch Bar and Both when
+`display` reports no usable Touch Bar; the item pointers live in a static
+`AtomicPtr` array. `menubar::show_pending_notice` skips while an alert is open
+so nested main-loop ticks cannot stack modal alerts; notices stay queued in
 `update.rs` until the open alert returns. The status item is the discoverable
 way to quit an `LSUIElement` app (and the only route to a manual update check
 outside the terminal).
+
+When the menu bar is an active lyric display (`--display menubar` or `both`,
+or any mode on a Mac without a Touch Bar), `menubar/lyrics.rs` draws the
+current line into an image for the status button; the menu stays attached.
+The symbol `♪` and status text (`Finding lyrics…`, etc.) use an attributed
+title in `labelColor` / `secondaryLabelColor` equivalents chosen from the
+button's effective appearance (dark or light), which is re-checked each draw.
+For a lyric line, the full line is rasterized once per line and appearance
+into dim and bright `CGImage`s, then each frame blits clipped slices of both
+into a reusable max-width `CGBitmapContext` and sets the result as the button
+image. Long lines scroll smoothly around the sweep head using prefix widths
+measured with `sizeWithAttributes:` (the same 62% focus fraction as the Touch
+Bar), capped at 220 pt; `window_geometry` is pure and unit-tested. The renderer
+holds its own playback clock anchor so `touchbar/` stays untouched, updates at
+most every 33 ms from the 60 fps timer (status item updates are the expensive
+part), and shows `♪` when idle, paused/collapsed (`SIGUSR2`/✕), or between
+lines. Backing vocals and the scrolling dots are not shown in the menu bar.
 
 ## Signals
 
 | Signal | Flag | Main-thread action |
 |---|---|---|
 | `SIGHUP`, `SIGINT`, `SIGTERM` | stop | `-[NSApplication terminate:]` |
-| `SIGUSR1` | open | `touchbar::present()` |
-| `SIGUSR2` | close | `touchbar::minimize()` |
+| `SIGUSR1` | open | `display::present()` |
+| `SIGUSR2` | close | `display::minimize()` |
 
 The signal handler uses only atomic stores, so it is async-signal-safe. The
 timer polls these flags on the main thread, avoiding AppKit calls from a signal
@@ -685,10 +761,11 @@ already made it an accessory) but keeps a bare binary usable for development.
 - **Timing logic stays pure.** `lyrics/model.rs` and `lyrics/parse/` contain
   no AppKit code and are unit-tested; keep new lyric math there.
 - **AppKit is split by ownership.** `touchbar/` owns everything that draws on
-  or controls the Touch Bar; `menubar.rs` owns app-level chrome outside it
-  (status item, menu, update alerts); `app.rs` stays lifecycle, timers,
+  or controls the Touch Bar; `menubar/` owns app-level chrome outside it
+  (status item, menu, menu bar lyrics, update alerts); `display.rs` decides
+  which outputs are active and routes state; `app.rs` stays lifecycle, timers,
   delegate actions, and the pump. New Touch Bar rendering belongs in
-  `touchbar/lyrics/`.
+  `touchbar/lyrics/`, menu bar rendering in `menubar/lyrics.rs`.
 - **Gate sleep prevention and 60 fps work.** Sleep prevention is decided by
   `touchbar::should_keep_awake` (presented + track + playing). New animated
   lyric states must be reported by `touchbar::needs_lyric_animation` so the

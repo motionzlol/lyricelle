@@ -1,88 +1,16 @@
-//! Menu bar status item and update alert UI.
-//!
-//! App-level AppKit chrome outside the Touch Bar itself: the `♪` status item
-//! (Show, Check for Updates…, Quit) and the alert used to surface update-check
-//! results. `app.rs` keeps the delegate actions and lifecycle glue.
+//! update alerts from the menu bar item.
 
-use std::ffi::CStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::objc::{self, c_bool, class, msg, sel, Id};
+use crate::objc::{self, class, msg, Id};
 use crate::update::Notice;
 
-/// NSVariableStatusItemLength.
-const STATUS_ITEM_LENGTH: f64 = -1.0;
 /// NSAlertFirstButtonReturn.
 const ALERT_FIRST_BUTTON: i64 = 1000;
-const STATUS_BUTTON_TITLE: &str = "♪";
-const STATUS_BUTTON_TOOLTIP: &str = "Lyricelle";
-const MENU_SHOW: &str = "Show Lyricelle";
-const MENU_CHECK_UPDATES: &str = "Check for Updates…";
-const MENU_QUIT: &str = "Quit Lyricelle";
 
 /// True while an update alert's modal loop is running, so nested main-loop
 /// ticks defer queued notices instead of stacking another `runModal`.
 static ALERT_OPEN: AtomicBool = AtomicBool::new(false);
-
-/// Adds a menu bar status item whose menu actions target `target` (the app
-/// delegate, which implements `showBar:`, `checkForUpdates:`, and `quitApp:`).
-pub(crate) unsafe fn install_status_item(target: Id) {
-    let bar = msg!(Id, (), class(c"NSStatusBar"), c"systemStatusBar");
-    if bar.is_null() {
-        return;
-    }
-    let item = msg!(Id, (f64), bar, c"statusItemWithLength:", STATUS_ITEM_LENGTH);
-    if item.is_null() {
-        return;
-    }
-    // `statusItemWithLength:` returns an autoreleased object. Keep it alive for
-    // the life of the process; the system removes it when the app exits.
-    let _retained: Id = msg!(Id, (), item, c"retain");
-
-    let button: Id = msg!(Id, (), item, c"button");
-    if !button.is_null() {
-        let title = objc::nsstring(STATUS_BUTTON_TITLE);
-        msg!((), (Id), button, c"setTitle:", title);
-        msg!((), (), title, c"release");
-        let tooltip = objc::nsstring(STATUS_BUTTON_TOOLTIP);
-        msg!((), (Id), button, c"setToolTip:", tooltip);
-        msg!((), (), tooltip, c"release");
-    }
-
-    let menu = msg!(Id, (), msg!(Id, (), class(c"NSMenu"), c"alloc"), c"init");
-    if menu.is_null() {
-        return;
-    }
-    add_menu_item(menu, MENU_SHOW, sel(c"showBar:"), target);
-    add_menu_item(menu, MENU_CHECK_UPDATES, sel(c"checkForUpdates:"), target);
-    let separator = msg!(Id, (), class(c"NSMenuItem"), c"separatorItem");
-    msg!((), (Id), menu, c"addItem:", separator);
-    add_menu_item(menu, MENU_QUIT, sel(c"quitApp:"), target);
-    msg!((), (Id), item, c"setMenu:", menu);
-    msg!((), (), menu, c"release");
-}
-
-unsafe fn add_menu_item(menu: Id, title: &str, action: objc::Sel, target: Id) {
-    let title_string = objc::nsstring(title);
-    let empty = objc::nsstring("");
-    let item = msg!(
-        Id,
-        (Id, objc::Sel, Id),
-        msg!(Id, (), class(c"NSMenuItem"), c"alloc"),
-        c"initWithTitle:action:keyEquivalent:",
-        title_string,
-        action,
-        empty
-    );
-    msg!((), (), title_string, c"release");
-    msg!((), (), empty, c"release");
-    if item.is_null() {
-        return;
-    }
-    msg!((), (Id), item, c"setTarget:", target);
-    msg!((), (Id), menu, c"addItem:", item);
-    msg!((), (), item, c"release");
-}
 
 /// Shows the next queued update-check notice, unless an alert is already open.
 /// Notices that arrive while a modal alert is up stay queued for a later tick.
@@ -139,7 +67,7 @@ unsafe fn show_update_notice(notice: Notice) {
             (objc::Bool),
             app,
             c"activateIgnoringOtherApps:",
-            c_bool(true)
+            objc::c_bool(true)
         );
     }
     ALERT_OPEN.store(true, Ordering::Release);
@@ -153,7 +81,7 @@ unsafe fn show_update_notice(notice: Notice) {
     }
 }
 
-unsafe fn set_alert_text(alert: Id, selector: &CStr, text: &str) {
+unsafe fn set_alert_text(alert: Id, selector: &std::ffi::CStr, text: &str) {
     let string = objc::nsstring(text);
     msg!((), (Id), alert, selector, string);
     msg!((), (), string, c"release");

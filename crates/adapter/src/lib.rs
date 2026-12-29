@@ -40,6 +40,7 @@ mod snapshot;
 mod timing;
 
 use std::io;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use commands::spawn_command_reader;
@@ -49,6 +50,9 @@ use snapshot::Snapshot;
 use timing::{monotonic_ns, TimingTracker};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
+// poll faster for a bit after a command so the player can catch up
+const SETTLE_INTERVAL: Duration = Duration::from_millis(100);
+const SETTLE_WINDOW: Duration = Duration::from_millis(1200);
 
 /// Writes the current metadata and timing frames once and returns.
 ///
@@ -85,27 +89,32 @@ pub unsafe extern "C" fn lyricelle_adapter_stream() {
         return;
     }
 
-    spawn_command_reader();
+    let (wake_tx, wake_rx) = mpsc::channel();
+    spawn_command_reader(wake_tx);
 
     let stdout = io::stdout();
     let mut last_metadata: Option<Snapshot> = None;
     let mut tracker = TimingTracker::new();
+    // start in the fast window so first state shows up quick
+    let mut settle_until: Option<Instant> = Some(Instant::now() + SETTLE_WINDOW);
 
     loop {
         let Some(snapshot) = query_snapshot(inbox) else {
-            // A slow reply timed out; keep the previous snapshot rather than
-            // emitting an empty track that clears playback and lyrics.
-            std::thread::sleep(POLL_INTERVAL);
+            // timeout: keep last snapshot (don't emit an empty track) and
+            // retry quick instead of sitting out the full poll gap.
+            settle_until = Some(Instant::now() + SETTLE_WINDOW);
+            wait_for_next_poll(&wake_rx, &mut settle_until);
             continue;
         };
         let metadata_changed = last_metadata
             .as_ref()
             .is_none_or(|previous| previous.metadata_differs(&snapshot));
+        // first poll isn't a track change, could be joining mid-song
         let track_changed = last_metadata
             .as_ref()
-            .is_none_or(|previous| previous.track_differs(&snapshot));
+            .is_some_and(|previous| previous.track_differs(&snapshot));
         if track_changed {
-            tracker.reset();
+            tracker.reset_after_track_change();
         }
 
         let mut out = stdout.lock();
@@ -125,6 +134,57 @@ pub unsafe extern "C" fn lyricelle_adapter_stream() {
         if metadata_changed {
             last_metadata = Some(snapshot);
         }
-        std::thread::sleep(POLL_INTERVAL);
+        wait_for_next_poll(&wake_rx, &mut settle_until);
+    }
+}
+
+// sleep till next poll, wake early on a playback command (also starts the fast window).
+fn wait_for_next_poll(wake: &Receiver<()>, settle_until: &mut Option<Instant>) {
+    let timeout = next_timeout(Instant::now(), settle_until);
+    match wake.recv_timeout(timeout) {
+        Ok(()) => {
+            *settle_until = Some(Instant::now() + SETTLE_WINDOW);
+            return;
+        }
+        Err(RecvTimeoutError::Timeout) => {}
+        Err(RecvTimeoutError::Disconnected) => {
+            std::thread::sleep(timeout);
+            return;
+        }
+    }
+    // command arrived while querying -> poll right away
+    if wake.try_recv().is_ok() {
+        *settle_until = Some(Instant::now() + SETTLE_WINDOW);
+    }
+}
+
+fn next_timeout(now: Instant, settle_until: &mut Option<Instant>) -> Duration {
+    match *settle_until {
+        Some(until) if until > now => (until - now).min(SETTLE_INTERVAL),
+        Some(_) => {
+            *settle_until = None;
+            POLL_INTERVAL
+        }
+        None => POLL_INTERVAL,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{next_timeout, POLL_INTERVAL, SETTLE_INTERVAL};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn timeout_is_fast_during_the_settle_window_then_back_to_normal() {
+        let now = Instant::now();
+        let mut settle = None;
+        assert_eq!(next_timeout(now, &mut settle), POLL_INTERVAL);
+
+        settle = Some(now + Duration::from_millis(1200));
+        assert_eq!(next_timeout(now, &mut settle), SETTLE_INTERVAL);
+
+        let later = now + Duration::from_millis(1200);
+        assert_eq!(next_timeout(later, &mut settle), POLL_INTERVAL);
+        assert_eq!(settle, None);
     }
 }

@@ -6,13 +6,13 @@ use std::ptr::{self, null_mut};
 use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::Mutex;
 
-use crate::config::{APP_NAME, DEFAULT_IDLE_TEXT};
-use crate::lyrics::{self, Lookup, LyricsStatus};
+use crate::config::{Config, DisplayChoice, APP_NAME, DEFAULT_IDLE_TEXT};
+use crate::display;
+use crate::lyrics;
 use crate::now_playing::{self, MediaCommand};
 use crate::objc::{self, bool_from_c, c_bool, class, msg, sel, Id, Imp};
 use crate::signals;
 use crate::sync::lock_or_recover;
-use crate::touchbar;
 
 const APP_DELEGATE_CLASS: &CStr = c"LyricelleAppDelegate";
 const ACTIVATION_POLICY_ACCESSORY: i64 = 1;
@@ -34,16 +34,13 @@ const REOPEN_ENCODING: &CStr = c"c@:@c";
 
 static DELEGATE: AtomicPtr<objc::ObjcObject> = AtomicPtr::new(ptr::null_mut());
 static LYRIC_TIMER: AtomicPtr<objc::ObjcObject> = AtomicPtr::new(ptr::null_mut());
-static STARTUP_IDLE_TEXT: Mutex<Option<String>> = Mutex::new(None);
-/// Track length from the newest timing frame, used when a track arrives so
-/// lyric matching can use the duration.
-static CURRENT_DURATION: Mutex<f64> = Mutex::new(0.0);
+static STARTUP: Mutex<Option<Config>> = Mutex::new(None);
 
 /// Runs the AppKit event loop until the app is asked to terminate.
 ///
 /// # Safety
 /// Must be called on the main thread, and only once per process.
-pub(crate) unsafe fn run(idle_text: String) -> Result<(), String> {
+pub(crate) unsafe fn run(config: Config) -> Result<(), String> {
     signals::install();
 
     // The pool is drained only at exit; setup objects stay alive for the run.
@@ -59,7 +56,7 @@ pub(crate) unsafe fn run(idle_text: String) -> Result<(), String> {
         return Err("could not create the app delegate".into());
     }
     DELEGATE.store(delegate, Ordering::Release);
-    *lock_or_recover(&STARTUP_IDLE_TEXT) = Some(idle_text);
+    *lock_or_recover(&STARTUP) = Some(config);
 
     // Accessory policy: no Dock icon or menu bar, but still able to own Touch
     // Bar items. The bundle's LSUIElement already sets this; the call also
@@ -76,7 +73,7 @@ pub(crate) unsafe fn run(idle_text: String) -> Result<(), String> {
     msg!((), (), app, c"run");
 
     // Also done in `applicationWillTerminate:`; both calls are idempotent.
-    touchbar::dismiss();
+    display::shutdown();
     now_playing::stop();
     msg!((), (), pool, c"drain");
     Ok(())
@@ -98,37 +95,19 @@ unsafe extern "C" fn on_main_loop_tick(_this: Id, _cmd: objc::Sel, _timer: Id) {
         return;
     }
     if signals::take_close_request() {
-        touchbar::minimize();
+        display::minimize();
     }
     if signals::take_open_request() {
-        touchbar::present();
+        display::present();
     }
-    let update = now_playing::take_update();
-    if let Some(sample) = update.timing {
-        *lock_or_recover(&CURRENT_DURATION) = sample.timing.duration;
-        touchbar::set_playback_timing(sample.timing, sample.observed_at, sample.transit);
-    }
-    if let Some(track) = update.track {
-        touchbar::set_now_playing(&track);
-        let duration = *lock_or_recover(&CURRENT_DURATION);
-        match lyrics::request(&track, duration) {
-            Lookup::Started => touchbar::set_lyrics_status(LyricsStatus::Loading),
-            Lookup::Ready(status) => touchbar::set_lyrics_status(status),
-            Lookup::Unchanged => {}
-        }
-    }
-    if let Some(status) = lyrics::take_update() {
-        touchbar::set_lyrics_status(status);
-    }
-    lyrics::maybe_retry();
-    touchbar::refresh_playback_time();
-    set_lyric_timer_running(touchbar::needs_lyric_animation());
+    display::tick();
+    set_lyric_timer_running(display::needs_lyric_animation());
     crate::menubar::show_pending_notice();
 }
 
 /// Main-thread timer for the lyric sweep, dots, marquee, and transitions.
 unsafe extern "C" fn on_lyric_tick(_this: Id, _cmd: objc::Sel, _timer: Id) {
-    touchbar::refresh_lyrics();
+    display::refresh_lyrics();
 }
 
 /// Starts or stops the 60 fps lyric timer so idle, paused, or minimized states
@@ -181,12 +160,12 @@ unsafe fn set_lyric_timer_running(running: bool) {
 
 /// Touch Bar "♪" strip button action, also used by the menu bar "Show" item.
 unsafe extern "C" fn show_bar(_this: Id, _cmd: objc::Sel, _sender: Id) {
-    touchbar::present();
+    display::present();
 }
 
 /// Touch Bar "✕" button action.
 unsafe extern "C" fn close_bar(_this: Id, _cmd: objc::Sel, _sender: Id) {
-    touchbar::minimize();
+    display::minimize();
 }
 
 /// Menu bar "Quit Lyricelle" action.
@@ -199,6 +178,17 @@ unsafe extern "C" fn check_for_updates(_this: Id, _cmd: objc::Sel, _sender: Id) 
     crate::update::spawn_manual_check();
 }
 
+// menu bar Display submenu item, tag picks the mode
+unsafe extern "C" fn select_display(_this: Id, _cmd: objc::Sel, sender: Id) {
+    let tag: i64 = msg!(i64, (), sender, c"tag");
+    let choice = match tag {
+        0 => DisplayChoice::MenuBar,
+        1 => DisplayChoice::TouchBar,
+        _ => DisplayChoice::Both,
+    };
+    display::select(choice);
+}
+
 /// Opening the app again (for example from Finder) brings the bar back.
 unsafe extern "C" fn application_should_handle_reopen(
     _this: Id,
@@ -206,7 +196,7 @@ unsafe extern "C" fn application_should_handle_reopen(
     _sender: Id,
     _has_visible_windows: objc::Bool,
 ) -> objc::Bool {
-    touchbar::present();
+    display::present();
     c_bool(true)
 }
 
@@ -254,17 +244,15 @@ unsafe extern "C" fn media_tap(_this: Id, _cmd: objc::Sel, sender: Id) {
 }
 
 unsafe extern "C" fn did_finish_launching(_this: Id, _cmd: objc::Sel, _notification: Id) {
-    let idle_text = lock_or_recover(&STARTUP_IDLE_TEXT)
-        .take()
-        .unwrap_or_else(|| DEFAULT_IDLE_TEXT.to_owned());
-
-    if let Err(message) = touchbar::install(delegate(), &idle_text) {
-        eprintln!("{APP_NAME}: {message}");
-        stop_app();
-        return;
-    }
-
-    crate::menubar::install_status_item(delegate());
+    let config = lock_or_recover(&STARTUP).take().unwrap_or(Config {
+        idle_text: DEFAULT_IDLE_TEXT.to_owned(),
+        display: None,
+    });
+    let choice = config
+        .display
+        .unwrap_or_else(|| crate::settings::load_display().unwrap_or(DisplayChoice::Auto));
+    let status_button = crate::menubar::install_status_item(delegate());
+    display::start(choice, delegate(), &config.idle_text, status_button);
 
     // Common modes keep the clock running while a gesture is tracked or an
     // alert is open.
@@ -296,21 +284,15 @@ unsafe extern "C" fn did_finish_launching(_this: Id, _cmd: objc::Sel, _notificat
     // The 60 fps lyric timer is started and invalidated on demand by
     // `set_lyric_timer_running` from the main-loop tick.
 
-    touchbar::present();
-
     if let Err(message) = now_playing::start() {
         eprintln!("{APP_NAME}: {message}");
     }
 
     crate::update::spawn_check();
-
-    eprintln!(
-        "{APP_NAME}: showing now playing + lyrics on the Touch Bar (tap: play/pause, swipe: previous/next, ✕ closes; ♪ in the menu bar to quit)"
-    );
 }
 
 unsafe extern "C" fn will_terminate(_this: Id, _cmd: objc::Sel, _notification: Id) {
-    touchbar::dismiss();
+    display::shutdown();
     lyrics::stop();
     now_playing::stop();
 }
@@ -328,7 +310,7 @@ unsafe fn make_delegate_class() -> Result<Id, String> {
         return Err("could not allocate the app delegate class".into());
     }
 
-    let methods: [(&CStr, Imp); 10] = [
+    let methods: [(&CStr, Imp); 11] = [
         (
             c"applicationDidFinishLaunching:",
             did_finish_launching as *const () as Imp,
@@ -341,6 +323,7 @@ unsafe fn make_delegate_class() -> Result<Id, String> {
         (c"closeBar:", close_bar as *const () as Imp),
         (c"quitApp:", quit_app as *const () as Imp),
         (c"checkForUpdates:", check_for_updates as *const () as Imp),
+        (c"selectDisplay:", select_display as *const () as Imp),
         (c"onMainLoopTick:", on_main_loop_tick as *const () as Imp),
         (c"onLyricTick:", on_lyric_tick as *const () as Imp),
         (c"mediaPan:", media_pan as *const () as Imp),

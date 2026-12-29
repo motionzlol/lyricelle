@@ -9,10 +9,12 @@ compile_error!("Lyricelle only supports macOS.");
 
 mod app;
 mod config;
+mod display;
 mod lyrics;
 mod menubar;
 mod now_playing;
 mod objc;
+mod settings;
 mod signals;
 mod sync;
 mod touchbar;
@@ -20,7 +22,7 @@ mod update;
 
 use std::process::ExitCode;
 
-use config::{Command, Config};
+use config::Command;
 
 fn main() -> ExitCode {
     let command = match config::parse_args(std::env::args().skip(1)) {
@@ -31,7 +33,7 @@ fn main() -> ExitCode {
         }
     };
 
-    let Config { idle_text } = match command {
+    let config = match command {
         Command::Help => {
             print!("{}", config::usage());
             return ExitCode::SUCCESS;
@@ -40,7 +42,7 @@ fn main() -> ExitCode {
         Command::Run(config) => config,
     };
 
-    match unsafe { app::run(idle_text) } {
+    match unsafe { app::run(config) } {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("{}: {message}", config::APP_NAME);
