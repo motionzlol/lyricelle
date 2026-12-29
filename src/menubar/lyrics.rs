@@ -59,6 +59,7 @@ struct MenubarLyrics {
     anchor: Option<TimeAnchor>,
     status: LyricsStatus,
     has_track: bool,
+    enabled: bool,
     presented: bool,
     layout: Option<LineLayout>,
     shown: Option<Shown>,
@@ -86,6 +87,7 @@ pub(crate) fn install(button: Id) {
             anchor: None,
             status: LyricsStatus::Idle,
             has_track: false,
+            enabled: false,
             presented: true,
             layout: None,
             shown: None,
@@ -99,6 +101,14 @@ pub(crate) fn install(button: Id) {
         ui.last_draw = Some(now);
         unsafe { draw(ui, now) };
     }
+}
+
+/// Whether the menu bar is one of the active lyric displays.
+pub(crate) fn set_enabled(enabled: bool) {
+    redraw_now(|ui, now| {
+        ui.enabled = enabled;
+        unsafe { draw(ui, now) };
+    });
 }
 
 /// Updates whether the lyric display is expanded or collapsed to the icon.
@@ -171,7 +181,7 @@ pub(crate) fn needs_animation() -> bool {
     let Some(ui) = guard.as_ref() else {
         return false;
     };
-    if !ui.presented || !ui.has_track {
+    if !ui.enabled || !ui.presented || !ui.has_track {
         return false;
     }
     let playing = ui
@@ -192,7 +202,7 @@ fn redraw_now(draw_ui: impl FnOnce(&mut MenubarLyrics, Instant)) {
 }
 
 unsafe fn draw(ui: &mut MenubarLyrics, now: Instant) {
-    if !ui.presented || !ui.has_track {
+    if !ui.enabled || !ui.presented || !ui.has_track {
         show_symbol(ui);
         return;
     }

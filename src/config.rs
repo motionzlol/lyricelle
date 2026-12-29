@@ -14,7 +14,7 @@ pub(crate) enum DisplayChoice {
 }
 
 impl DisplayChoice {
-    fn parse(value: &str) -> Option<Self> {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
         match value {
             "auto" => Some(Self::Auto),
             "menubar" | "menu-bar" => Some(Self::MenuBar),
@@ -23,13 +23,24 @@ impl DisplayChoice {
             _ => None,
         }
     }
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::MenuBar => "menubar",
+            Self::TouchBar => "touchbar",
+            Self::Both => "both",
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Config {
     /// Text shown next to the placeholder cover when no music is playing.
     pub(crate) idle_text: String,
-    pub(crate) display: DisplayChoice,
+    /// `None` when `--display` was not passed, so the last mode picked from the
+    /// menu bar (or `auto`) applies.
+    pub(crate) display: Option<DisplayChoice>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -48,7 +59,7 @@ where
     I: IntoIterator<Item = String>,
 {
     let mut idle_text: Option<String> = None;
-    let mut display = DisplayChoice::Auto;
+    let mut display: Option<DisplayChoice> = None;
     let mut check_update = false;
 
     let mut args = args.into_iter();
@@ -60,10 +71,10 @@ where
                 let value = args
                     .next()
                     .ok_or_else(|| "`--display` needs a value".to_owned())?;
-                display = parse_display(&value)?;
+                display = Some(parse_display(&value)?);
             }
             _ if arg.starts_with("--display=") => {
-                display = parse_display(&arg["--display=".len()..])?;
+                display = Some(parse_display(&arg["--display=".len()..])?);
             }
             _ if arg.starts_with('-') && arg.len() > 1 => {
                 return Err(format!("unknown option `{arg}`"));
@@ -126,7 +137,9 @@ Options:
   --check-update     Check GitHub for a newer release and exit
   --display MODE     Where to show lyrics: auto, menubar, touchbar, or both
                      (default: auto, which picks the Touch Bar if this Mac has
-                     one and the menu bar otherwise)
+                     one and the menu bar otherwise). The menu bar item's
+                     Display submenu switches modes live and remembers the
+                     choice; passing --display overrides it for this run.
 
 Signals:
   SIGHUP, SIGINT, SIGTERM    Quit and remove the Touch Bar (Ctrl-C in a terminal)
@@ -160,7 +173,7 @@ mod tests {
     fn defaults_to_nothing_playing() {
         assert_eq!(idle_text_of(run(&[]).unwrap()), DEFAULT_IDLE_TEXT);
         assert_eq!(idle_text_of(run(&[]).unwrap()), "Nothing playing");
-        assert_eq!(config_of(run(&[]).unwrap()).display, DisplayChoice::Auto);
+        assert_eq!(config_of(run(&[]).unwrap()).display, None);
     }
 
     #[test]
@@ -182,9 +195,9 @@ mod tests {
         ];
         for (value, expected) in cases {
             let split = config_of(run(&["--display", value]).unwrap());
-            assert_eq!(split.display, expected);
+            assert_eq!(split.display, Some(expected));
             let joined = config_of(run(&[&format!("--display={value}")]).unwrap());
-            assert_eq!(joined.display, expected);
+            assert_eq!(joined.display, Some(expected));
         }
     }
 

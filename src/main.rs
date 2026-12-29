@@ -14,6 +14,7 @@ mod lyrics;
 mod menubar;
 mod now_playing;
 mod objc;
+mod settings;
 mod signals;
 mod sync;
 mod touchbar;

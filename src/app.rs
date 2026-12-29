@@ -79,7 +79,7 @@ pub(crate) unsafe fn run(config: Config) -> Result<(), String> {
     Ok(())
 }
 
-fn delegate() -> Id {
+pub(crate) fn delegate() -> Id {
     DELEGATE.load(Ordering::Acquire)
 }
 
@@ -178,6 +178,17 @@ unsafe extern "C" fn check_for_updates(_this: Id, _cmd: objc::Sel, _sender: Id) 
     crate::update::spawn_manual_check();
 }
 
+/// Menu bar Display submenu action; the item tag picks the mode.
+unsafe extern "C" fn select_display(_this: Id, _cmd: objc::Sel, sender: Id) {
+    let tag: i64 = msg!(i64, (), sender, c"tag");
+    let choice = match tag {
+        0 => DisplayChoice::MenuBar,
+        1 => DisplayChoice::TouchBar,
+        _ => DisplayChoice::Both,
+    };
+    display::select(choice);
+}
+
 /// Opening the app again (for example from Finder) brings the bar back.
 unsafe extern "C" fn application_should_handle_reopen(
     _this: Id,
@@ -235,10 +246,13 @@ unsafe extern "C" fn media_tap(_this: Id, _cmd: objc::Sel, sender: Id) {
 unsafe extern "C" fn did_finish_launching(_this: Id, _cmd: objc::Sel, _notification: Id) {
     let config = lock_or_recover(&STARTUP).take().unwrap_or(Config {
         idle_text: DEFAULT_IDLE_TEXT.to_owned(),
-        display: DisplayChoice::Auto,
+        display: None,
     });
+    let choice = config
+        .display
+        .unwrap_or_else(|| crate::settings::load_display().unwrap_or(DisplayChoice::Auto));
     let status_button = crate::menubar::install_status_item(delegate());
-    display::start(config.display, delegate(), &config.idle_text, status_button);
+    display::start(choice, delegate(), &config.idle_text, status_button);
 
     // Common modes keep the clock running while a gesture is tracked or an
     // alert is open.
@@ -296,7 +310,7 @@ unsafe fn make_delegate_class() -> Result<Id, String> {
         return Err("could not allocate the app delegate class".into());
     }
 
-    let methods: [(&CStr, Imp); 10] = [
+    let methods: [(&CStr, Imp); 11] = [
         (
             c"applicationDidFinishLaunching:",
             did_finish_launching as *const () as Imp,
@@ -309,6 +323,7 @@ unsafe fn make_delegate_class() -> Result<Id, String> {
         (c"closeBar:", close_bar as *const () as Imp),
         (c"quitApp:", quit_app as *const () as Imp),
         (c"checkForUpdates:", check_for_updates as *const () as Imp),
+        (c"selectDisplay:", select_display as *const () as Imp),
         (c"onMainLoopTick:", on_main_loop_tick as *const () as Imp),
         (c"onLyricTick:", on_lyric_tick as *const () as Imp),
         (c"mediaPan:", media_pan as *const () as Imp),

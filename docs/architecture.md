@@ -13,8 +13,9 @@ Dependencies point downward only:
 ```text
 main.rs
   ├── config.rs             pure CLI parsing and usage text
+  ├── settings.rs           tiny saved display-mode file
   ├── app.rs                AppKit lifecycle, delegate callbacks and actions, main timer, on-demand 60 fps lyric timer
-  │     ├── display.rs      display mode, output routing to the Touch Bar and menu bar
+  │     ├── display.rs      display mode, output routing and live switching for the Touch Bar and menu bar
   │     ├── signals.rs      POSIX signal flags (no AppKit knowledge)
   │     ├── sync.rs         mutex locking that tolerates poisoned locks
   │     ├── menubar/
@@ -141,16 +142,26 @@ crates/adapter/            separate cdylib loaded by /usr/bin/perl
   backend) and keeps the active outputs. A requested Touch Bar with no
   hardware, or a failed `touchbar::install`, falls back to the menu bar. It
   fans timing, track, lyric status, refresh, and present/minimize calls out to
-  whichever displays are active; duration is kept here for lyric lookup.
-  `resolve` is pure and unit-tested.
+  whichever displays are active; duration is kept here for lyric lookup, and
+  the latest track, timing sample, and lyric status are snapshotted so
+  `select()` (the menu bar Display submenu) can install/enable an output and
+  replay current state into it at runtime. Turning the Touch Bar off calls
+  `touchbar::dismiss()`; turning it back on installs it again and replays the
+  snapshot. The chosen mode is saved with `settings::save_display`.
+  `resolve` and `effective_choice` are pure and unit-tested.
+- **`settings.rs`** reads and writes the display mode picked from the menu bar
+  as a `display=` line in `~/Library/Application Support/lyricelle/settings`.
+  `--display` on the command line overrides it for that run. Parsing is pure
+  and unit-tested.
 - **`menubar/`** builds the app-level AppKit chrome outside the Touch Bar:
   `mod.rs` owns the `♪` `NSStatusItem` + `NSMenu` and exports
-  `install_status_item(target) -> button`; `alerts.rs` owns the `NSAlert` used
-  for update notices and `show_pending_notice()`; `lyrics.rs` renders the
-  lyric line into the status button's attributed title when the menu bar is
-  an active output. The delegate actions stay in `app.rs`. Alerts are guarded
-  so a nested main-loop tick cannot re-enter `runModal`, and notices queue in
-  `update.rs`.
+  `install_status_item(target) -> button` plus
+  `set_display_menu_state(choice, has_touchbar)`; `alerts.rs` owns the
+  `NSAlert` used for update notices and `show_pending_notice()`; `lyrics.rs`
+  renders the lyric line into the status button's attributed title when the
+  menu bar is an active output. The delegate actions stay in `app.rs`. Alerts
+  are guarded so a nested main-loop tick cannot re-enter `runModal`, and
+  notices queue in `update.rs`.
 - **`signals.rs`** is tiny on purpose: the C signal handler only sets atomics.
   AppKit work always happens later on the main thread.
 - **`config.rs`** is pure Rust and unit-tested; no Cocoa is initialized in tests.
@@ -232,15 +243,17 @@ bundle, at `liblyricelle_adapter.dylib` next to a development binary, or at
 2. `app::run` installs signal handlers, creates an accessory `NSApplication`,
    and registers a runtime-built Objective-C delegate class.
 3. `applicationDidFinishLaunching:` installs the menu bar status item (`♪`
-   with Show Lyricelle, Check for Updates…, Quit Lyricelle), then calls
-   `display::start` with the parsed `--display` choice and the status button.
+   with Show Lyricelle, Display, Check for Updates…, Quit Lyricelle), then
+   resolves the display choice (`--display`, else the saved setting, else
+   `auto`) and calls `display::start` with it and the status button.
    `display::start` resolves the outputs, installs the Touch Bar UI when it is
    active (falling back to the menu bar on failure), installs the menu bar
-   lyric renderer when it is active, and presents the Touch Bar. It then
-   schedules a 0.1 s repeating main timer in common run-loop modes and starts
-   the now-playing helper. A helper start failure is logged and non-fatal. The
-   60 fps lyric timer is created lazily by `set_lyric_timer_running` only
-   while `display::needs_lyric_animation()` reports work (playing lyrics or an
+   lyric renderer always and enables it when active, updates the Display menu
+   checkmarks, and presents the Touch Bar. It then schedules a 0.1 s repeating
+   main timer in common run-loop modes and starts the now-playing helper. A
+   helper start failure is logged and non-fatal. The 60 fps lyric timer is
+   created lazily by `set_lyric_timer_running` only while
+   `display::needs_lyric_animation()` reports work (playing lyrics or an
    unfinished slide/fade transition), and is invalidated when paused, static,
    or collapsed.
 4. The bar stays up across app switches because it is presented with
@@ -642,13 +655,18 @@ spans 924–996 pt.
 tooltip "Lyricelle") with an `NSMenu` containing:
 
 - **Show Lyricelle** → `showBar:` → `display::present()`
+- **Display** submenu (Menu Bar / Touch Bar / Both, item tags 0/1/2) →
+  `selectDisplay:` → `display::select(choice)`
 - **Check for Updates…** → `checkForUpdates:` → `update::spawn_manual_check()`
 - **Quit Lyricelle** → `quitApp:` → `-[NSApplication terminate:]`
 
 The menu items target the app delegate. The status item is created before
 `display::start` and retained for the life of the process (the system removes
-it when the app exits). `menubar::show_pending_notice` skips while an alert is
-open so nested main-loop ticks cannot stack modal alerts; notices stay queued in
+it when the app exits). `menubar::set_display_menu_state` sets the radio
+checkmark on the active mode and disables Touch Bar and Both when
+`display` reports no usable Touch Bar; the item pointers live in a static
+`AtomicPtr` array. `menubar::show_pending_notice` skips while an alert is open
+so nested main-loop ticks cannot stack modal alerts; notices stay queued in
 `update.rs` until the open alert returns. The status item is the discoverable
 way to quit an `LSUIElement` app (and the only route to a manual update check
 outside the terminal).
