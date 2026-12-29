@@ -43,7 +43,7 @@ the bar doesn't care which app is in front. switch windows all you like, it stay
 - **no squinting:** when a line is too long it slides sideways instead of shrinking, keeping the words big and readable.
 - **instrumentals:** intros, mid-song breaks and outros become three dots that fill up slowly.
 - **plays well with everything:** spotify, apple music, youtube in a browser. if it shows up in now playing, lyricelle follows it.
-- **works offline:** lyrics that have been found are kept on disk, so songs you've played before load without a connection.
+- **works offline:** once lyrics have loaded for a song, they're saved on your mac, so replaying it later works without a connection.
 - **same line in the menu bar:** on macs without a touch bar, the live line sits next to the clock instead.
 
 <a id="menu-bar" name="menu-bar"></a>
@@ -62,7 +62,7 @@ without a touch bar, the menu bar item *is* the lyric line. words you've already
 - **display:** pick **menu bar**, **touch bar** or **both**. your choice sticks between launches
 - **quit lyricelle:** close the app
 
-if your mac has no touch bar, the touch bar options appear greyed out. folding the bar with <kbd>✕</kbd> turns the menu bar item back into a plain <kbd>♪</kbd> until you choose **show lyricelle**.
+on macs without a touch bar the touch bar options appear greyed out. if lyrics show in both places, folding the bar with <kbd>✕</kbd> turns the menu bar line back into a plain <kbd>♪</kbd> until you choose **show lyricelle**.
 
 <a id="install" name="install"></a>
 <img src="docs/readme/install.svg" alt="install" width="100%" />
@@ -76,7 +76,7 @@ if your mac has no touch bar, the touch bar options appear greyed out. folding t
    - **macOS 11–12:** **System Preferences → Security & Privacy → General → Open Anyway**
 
 > [!NOTE]
-> the first song you play needs an internet connection so lyricelle can find the lyrics. once found, they're saved and work offline from then on.
+> every song needs an internet connection the first time lyricelle looks it up. once found, the lyrics are saved and work offline from then on.
 
 > [!IMPORTANT]
 > lyricelle isn't on the mac app store, which is why macOS asks you to confirm the first launch.
@@ -84,11 +84,11 @@ if your mac has no touch bar, the touch bar options appear greyed out. folding t
 <a id="updating" name="updating"></a>
 <img src="docs/readme/updating.svg" alt="updating" width="100%" />
 
-lyricelle quietly checks github for a new release at launch. after a successful check it waits 24 hours before checking again. if there's something newer, you'll get a popup with an **open release page** button. you can also look right away via **check for updates…** in the <kbd>♪</kbd> menu.
+lyricelle quietly checks github for a new release at launch. after a successful check it waits 24 hours before checking again. if there's something newer, you'll get a popup with an **open release page** button. you can also look right away via **check for updates…** in the menu bar menu.
 
 to update yourself, tick these off:
 
-- [ ] quit lyricelle from the <kbd>♪</kbd> menu
+- [ ] quit lyricelle from the menu bar menu
 - [ ] download the zip for your mac from the [latest release](https://github.com/motionzlol/lyricelle/releases/latest)
 - [ ] unzip it and swap the new `Lyricelle.app` for the old one in **Applications**
 - [ ] open it again
@@ -116,7 +116,7 @@ the track has no vocals, at least according to the databases. nothing to show he
 <details>
 <summary><b>it says "no synced lyrics"</b></summary>
 
-neither database has word- or line-timed lyrics for this track. plain unsynced lyrics aren't shown, so there's nothing to fix.
+lyricelle couldn't find word- or line-timed lyrics for this track. plain unsynced lyrics aren't shown, so there's nothing to fix here.
 
 </details>
 
@@ -137,14 +137,14 @@ that's the first-launch approval. allow it under **Open Anyway** as shown in [in
 <details>
 <summary><b>i can't see the bar</b></summary>
 
-first make sure lyricelle is running. then tap <kbd>♪</kbd> in the control strip or choose **show lyricelle** from the <kbd>♪</kbd> menu, since the bar may just be folded away.
+first make sure lyricelle is running. then tap <kbd>♪</kbd> in the control strip or choose **show lyricelle** from the menu bar menu, since the bar may just be folded away.
 
 </details>
 
 <details>
 <summary><b>the version number didn't change after updating</b></summary>
 
-you probably replaced the app while the old one was still open. quit lyricelle from the <kbd>♪</kbd> menu, replace `Lyricelle.app`, and open it again.
+you probably replaced the app while the old one was still open. quit lyricelle from the menu bar menu, replace `Lyricelle.app`, and open it again.
 
 </details>
 
@@ -158,7 +158,7 @@ you probably replaced the app while the old one was still open. quit lyricelle f
 <a id="lyrics-and-privacy" name="lyrics-and-privacy"></a>
 <img src="docs/readme/lyrics-and-privacy.svg" alt="lyrics and privacy" width="100%" />
 
-lyric sources are two community-run databases: [lrc.red][lrc] first (it has the good word-by-word timing), then [LRCLIB][lrclib] as a backup.[^1] if a song only has line-level timing, lyricelle still gives it a smooth sweep across the line.
+lyric sources are two community-run databases: [lrc.red][lrc] first, then [LRCLIB][lrclib] as a backup.[^1] both can supply word-by-word timing, though lrc.red gets checked first. if a song only has line-level timing, lyricelle still gives it a smooth sweep across the line.
 
 > no account, no sign-in, no ads, no analytics. just lyrics.
 
@@ -171,7 +171,7 @@ found lyrics are stored locally on your mac. lyricelle isn't affiliated with app
 
 <br />
 
-lyricelle is a dependency-free rust app. everything (json, xml, yaml and lrc parsing, touch bar views via the objective-c runtime, https through the system `curl`) lives in this repo with no third-party crates. the internals are written up in [`docs/architecture.md`](docs/architecture.md).
+lyricelle is a dependency-free rust app with no third-party crates. the json, xml, yaml and lrc parsers, the raw objective-c touch bar calls, and the https client (a thin wrapper around the system `curl`) all live in this repo. the internals are written up in [`docs/architecture.md`](docs/architecture.md).
 
 you'll need the xcode command line tools and a stable rust toolchain:
 
@@ -201,6 +201,7 @@ handy options:
 - `lyricelle [IDLE_TEXT]` sets the placeholder text when nothing's playing (default `Nothing playing`)
 - `--display auto|menubar|touchbar|both` picks where lyrics show for this run (default `auto`)
 - `LYRICELLE_NO_UPDATE_CHECK=1` skips the background update check
+- `--check-update` checks for a newer release from a terminal and exits
 - `--help` lists the full usage and signals
 
 tested on macOS 26.7 on an intel touch bar macbook pro.
