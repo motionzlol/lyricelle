@@ -3,7 +3,7 @@
 //! used when lyrics go in the menu bar (--display or no touch bar). button
 //! keeps its menu. ♪ / status text are an attributed title; the lyric line is
 //! an image so sweep + scroll move smooth instead of stepping per char.
-//! redraws capped around 30fps.
+//! redraws capped around 48fps.
 
 use std::ffi::c_void;
 use std::ptr;
@@ -26,8 +26,11 @@ const SCROLL_FADE: f64 = 14.0;
 const BLEND_DESTINATION_IN: i32 = 22;
 // a bit of room top/bottom so glyph edges don't clip
 const VERTICAL_PADDING: f64 = 1.0;
-// status item updates are pricey, cap redraws around 30fps
-const REDRAW_INTERVAL: Duration = Duration::from_millis(33);
+// status item updates are pricey, cap redraws at 48fps
+const REDRAW_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 48);
+// new line slides up and fades in over this long
+const LINE_ANIMATE: Duration = Duration::from_millis(180);
+const LINE_RISE: f64 = 5.0;
 // rgba8888 premultiplied: kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big
 const BITMAP_INFO: u32 = 16385;
 
@@ -68,6 +71,7 @@ extern "C" {
     fn CGContextDrawImage(context: CGContextRef, rect: objc::CGRect, image: CGImageRef);
     fn CGContextSaveGState(context: CGContextRef);
     fn CGContextRestoreGState(context: CGContextRef);
+    fn CGContextSetAlpha(context: CGContextRef, alpha: f64);
     fn CGContextSetBlendMode(context: CGContextRef, mode: i32);
     fn CGContextDrawLinearGradient(
         context: CGContextRef,
@@ -118,6 +122,7 @@ enum Shown {
         width: i64,
         scroll: i64,
         bright: i64,
+        enter: i64,
     },
 }
 
@@ -142,6 +147,8 @@ struct MenubarLyrics {
     window_scale: f64,
     shown: Option<Shown>,
     last_draw: Option<Instant>,
+    last_line: Option<usize>,
+    line_started: Option<Instant>,
 }
 
 // appkit pointers are main-thread only, kept under STATE
@@ -177,6 +184,8 @@ pub(crate) fn install(button: Id) {
             window_scale: 0.0,
             shown: None,
             last_draw: None,
+            last_line: None,
+            line_started: None,
         }
     };
     let mut guard = lock_or_recover(&STATE);
@@ -237,6 +246,8 @@ pub(crate) fn set_lyrics_status(status: LyricsStatus) {
     redraw_now(|ui, now| {
         ui.status = status;
         ui.shown = None;
+        ui.last_line = None;
+        ui.line_started = None;
         unsafe { draw(ui, now) };
     });
 }
@@ -271,7 +282,10 @@ pub(crate) fn needs_animation() -> bool {
         .anchor
         .as_ref()
         .is_some_and(|anchor| anchor.timing.rate.is_finite() && anchor.timing.rate > 0.0);
-    playing && matches!(&ui.status, LyricsStatus::Ready(_))
+    let animating = ui
+        .line_started
+        .is_some_and(|started| started.elapsed() < LINE_ANIMATE);
+    (playing || animating) && matches!(&ui.status, LyricsStatus::Ready(_))
 }
 
 fn redraw_now(draw_ui: impl FnOnce(&mut MenubarLyrics, Instant)) {
@@ -303,7 +317,7 @@ unsafe fn draw_inner(ui: &mut MenubarLyrics, now: Instant) {
         show_symbol(ui);
         return;
     }
-    let (text, sweep) = match &ui.status {
+    let (text, sweep, index) = match &ui.status {
         LyricsStatus::Loading => return show_status(ui, STATUS_LOADING),
         LyricsStatus::Instrumental => return show_status(ui, STATUS_INSTRUMENTAL),
         LyricsStatus::Unavailable => return show_status(ui, STATUS_UNAVAILABLE),
@@ -320,10 +334,14 @@ unsafe fn draw_inner(ui: &mut MenubarLyrics, now: Instant) {
             if line.text.is_empty() {
                 return show_symbol(ui);
             }
-            (line.text.clone(), sweep_position(line, elapsed))
+            (line.text.clone(), sweep_position(line, elapsed), index)
         }
     };
-    draw_line(ui, &text, sweep);
+    if ui.last_line != Some(index) {
+        ui.last_line = Some(index);
+        ui.line_started = Some(now);
+    }
+    draw_line(ui, &text, sweep, now);
 }
 
 fn clock_state(anchor: Option<&TimeAnchor>, now: Instant) -> (f64, f64) {
@@ -362,7 +380,7 @@ fn tenths(value: f64) -> i64 {
     (value * 10.0).round() as i64
 }
 
-unsafe fn draw_line(ui: &mut MenubarLyrics, text: &str, sweep: f64) {
+unsafe fn draw_line(ui: &mut MenubarLyrics, text: &str, sweep: f64, now: Instant) {
     if ui.layout.as_ref().is_none_or(|layout| layout.text != text) {
         ui.layout = Some(build_layout(text, ui.attrs_bright));
     }
@@ -379,18 +397,37 @@ unsafe fn draw_line(ui: &mut MenubarLyrics, text: &str, sweep: f64) {
         show_symbol(ui);
         return;
     }
+    let (enter, rise, enter_key) = line_animation(ui.line_started, now);
+    if ui
+        .line_started
+        .is_some_and(|started| now.saturating_duration_since(started) >= LINE_ANIMATE)
+    {
+        ui.line_started = None;
+    }
     let key = Shown::Line {
         text: text.to_owned(),
         width: tenths(geometry.visible_width),
         scroll: tenths(geometry.scroll_x),
         bright: tenths(geometry.bright_x),
+        enter: enter_key,
     };
     if ui.shown.as_ref() == Some(&key) {
         return;
     }
-    if render_line_image(ui, &geometry) {
+    if render_line_image(ui, &geometry, enter, rise) {
         ui.shown = Some(key);
     }
+}
+
+fn line_animation(started: Option<Instant>, now: Instant) -> (f64, f64, i64) {
+    let Some(started) = started else {
+        return (1.0, 0.0, 1000);
+    };
+    let raw = (now.saturating_duration_since(started).as_secs_f64() / LINE_ANIMATE.as_secs_f64())
+        .clamp(0.0, 1.0);
+    let enter = 1.0 - (1.0 - raw).powi(3);
+    let rise = -LINE_RISE * (1.0 - enter);
+    (enter, rise, (enter * 1000.0).round() as i64)
 }
 
 // rebuild colors when menubar flips light/dark
@@ -573,7 +610,12 @@ unsafe fn render_text_image(
 }
 
 // blit the visible slice onto the button and return whether it worked
-unsafe fn render_line_image(ui: &mut MenubarLyrics, geometry: &LineGeometry) -> bool {
+unsafe fn render_line_image(
+    ui: &mut MenubarLyrics,
+    geometry: &LineGeometry,
+    enter: f64,
+    rise: f64,
+) -> bool {
     let scale = backing_scale(ui.button);
     let cg = ensure_window_context(ui, scale);
     if cg.is_null() {
@@ -588,8 +630,10 @@ unsafe fn render_line_image(ui: &mut MenubarLyrics, geometry: &LineGeometry) -> 
     let height = ui.line_height;
 
     CGContextClearRect(cg, objc::rect(0.0, 0.0, MAX_WIDTH, height));
-    let full_rect = objc::rect(-geometry.scroll_x, 0.0, line.width, height);
+    let full_rect = objc::rect(-geometry.scroll_x, rise, line.width, height);
 
+    CGContextSaveGState(cg);
+    CGContextSetAlpha(cg, enter);
     CGContextSaveGState(cg);
     CGContextClipToRect(cg, objc::rect(0.0, 0.0, geometry.visible_width, height));
     CGContextDrawImage(cg, full_rect, line.dim_image);
@@ -601,6 +645,7 @@ unsafe fn render_line_image(ui: &mut MenubarLyrics, geometry: &LineGeometry) -> 
         CGContextDrawImage(cg, full_rect, line.bright_image);
         CGContextRestoreGState(cg);
     }
+    CGContextRestoreGState(cg);
 
     apply_scroll_fade(cg, geometry, line.width, height);
 
@@ -759,6 +804,8 @@ fn backing_scale(button: Id) -> f64 {
 }
 
 unsafe fn show_symbol(ui: &mut MenubarLyrics) {
+    ui.last_line = None;
+    ui.line_started = None;
     if ui.shown.as_ref() == Some(&Shown::Symbol) {
         return;
     }
@@ -767,6 +814,8 @@ unsafe fn show_symbol(ui: &mut MenubarLyrics) {
 }
 
 unsafe fn show_status(ui: &mut MenubarLyrics, text: &'static str) {
+    ui.last_line = None;
+    ui.line_started = None;
     let key = Shown::Status(text);
     if ui.shown.as_ref() == Some(&key) {
         return;
@@ -904,7 +953,10 @@ fn width_at(prefix: &[f64], position: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{scroll_fades, window_geometry};
+    use super::{
+        line_animation, scroll_fades, window_geometry, LineGeometry, LINE_ANIMATE, LINE_RISE,
+    };
+    use std::time::{Duration, Instant};
 
     // pretend every char is `width` points wide
     fn prefix(count: usize, width: f64) -> Vec<f64> {
@@ -984,6 +1036,46 @@ mod tests {
         let short = prefix(10, 10.0);
         let fits = window_geometry(&short, 5.0, 220.0);
         assert_eq!(scroll_fades(&fits, short[10]), (false, false));
+
+        let tiny_scroll = LineGeometry {
+            visible_width: 220.0,
+            scroll_x: 0.4,
+            bright_x: 0.0,
+        };
+        assert_eq!(scroll_fades(&tiny_scroll, 300.0), (false, true));
+        let tiny_right = LineGeometry {
+            visible_width: 220.0,
+            scroll_x: 80.0,
+            bright_x: 0.0,
+        };
+        assert_eq!(scroll_fades(&tiny_right, 300.4), (true, false));
+    }
+
+    #[test]
+    fn new_line_eases_up_and_fades_in() {
+        let start = Instant::now();
+        assert_eq!(line_animation(None, start), (1.0, 0.0, 1000));
+
+        let (enter, rise, key) = line_animation(Some(start), start);
+        assert_eq!(enter, 0.0);
+        assert_eq!(rise, -LINE_RISE);
+        assert_eq!(key, 0);
+
+        let mid = start + LINE_ANIMATE / 2;
+        let (enter, rise, key) = line_animation(Some(start), mid);
+        assert!(enter > 0.5 && enter < 1.0);
+        assert!(rise < 0.0 && rise > -LINE_RISE);
+        assert!(key > 500 && key < 1000);
+
+        let done = start + LINE_ANIMATE;
+        let (enter, rise, key) = line_animation(Some(start), done);
+        assert_eq!(enter, 1.0);
+        assert_eq!(rise, 0.0);
+        assert_eq!(key, 1000);
+        assert_eq!(
+            line_animation(Some(start), done + Duration::from_millis(1)).0,
+            1.0
+        );
     }
 
     #[test]
