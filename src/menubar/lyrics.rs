@@ -20,6 +20,10 @@ const FONT_SIZE: f64 = 13.0;
 const MAX_WIDTH: f64 = 220.0;
 // where the sweep head sits while scrolling
 const HORIZONTAL_FOCUS: f64 = 0.62;
+// width of the soft edge fade on scrolled lines
+const SCROLL_FADE: f64 = 14.0;
+// kCGBlendModeDestinationIn
+const BLEND_DESTINATION_IN: i32 = 22;
 // a bit of room top/bottom so glyph edges don't clip
 const VERTICAL_PADDING: f64 = 1.0;
 // status item updates are pricey, cap redraws around 30fps
@@ -36,6 +40,7 @@ const STATUS_INSTRUMENTAL: &str = "Instrumental";
 type CGContextRef = *mut c_void;
 type CGColorSpaceRef = *mut c_void;
 type CGImageRef = *mut c_void;
+type CGGradientRef = *mut c_void;
 
 extern "C" {
     static NSAppearanceNameAqua: Id;
@@ -63,6 +68,21 @@ extern "C" {
     fn CGContextDrawImage(context: CGContextRef, rect: objc::CGRect, image: CGImageRef);
     fn CGContextSaveGState(context: CGContextRef);
     fn CGContextRestoreGState(context: CGContextRef);
+    fn CGContextSetBlendMode(context: CGContextRef, mode: i32);
+    fn CGContextDrawLinearGradient(
+        context: CGContextRef,
+        gradient: CGGradientRef,
+        start: objc::CGPoint,
+        end: objc::CGPoint,
+        options: u32,
+    );
+    fn CGGradientCreateWithColorComponents(
+        space: CGColorSpaceRef,
+        components: *const f64,
+        locations: *const f64,
+        count: usize,
+    ) -> CGGradientRef;
+    fn CGGradientRelease(gradient: CGGradientRef);
     fn CGImageRelease(image: CGImageRef);
     fn CGImageCreateWithImageInRect(image: CGImageRef, rect: objc::CGRect) -> CGImageRef;
 }
@@ -582,6 +602,8 @@ unsafe fn render_line_image(ui: &mut MenubarLyrics, geometry: &LineGeometry) -> 
         CGContextRestoreGState(cg);
     }
 
+    apply_scroll_fade(cg, geometry, line.width, height);
+
     let full = CGBitmapContextCreateImage(cg);
     if full.is_null() {
         return false;
@@ -614,6 +636,69 @@ unsafe fn render_line_image(ui: &mut MenubarLyrics, geometry: &LineGeometry) -> 
     msg!((), (Id), ui.button, c"setImage:", image);
     release_object(image);
     true
+}
+
+// (fade left, fade right) for a line scrolled inside the visible window
+fn scroll_fades(geometry: &LineGeometry, total_width: f64) -> (bool, bool) {
+    let left = geometry.scroll_x > 0.5;
+    let right = geometry.scroll_x + geometry.visible_width < total_width - 0.5;
+    (left, right)
+}
+
+// soften whichever edges of a scrolled line are cut off
+unsafe fn apply_scroll_fade(
+    cg: CGContextRef,
+    geometry: &LineGeometry,
+    total_width: f64,
+    height: f64,
+) {
+    let (fade_left, fade_right) = scroll_fades(geometry, total_width);
+    if (!fade_left && !fade_right) || geometry.visible_width <= 0.0 {
+        return;
+    }
+    let fade = SCROLL_FADE.min(geometry.visible_width / 2.0);
+    let space = CGColorSpaceCreateDeviceRGB();
+    if space.is_null() {
+        return;
+    }
+    let colors = [1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+    let locations = [0.0, 1.0];
+    let gradient =
+        CGGradientCreateWithColorComponents(space, colors.as_ptr(), locations.as_ptr(), 2);
+    if !gradient.is_null() {
+        if fade_left {
+            CGContextSaveGState(cg);
+            CGContextClipToRect(cg, objc::rect(0.0, 0.0, fade, height));
+            CGContextSetBlendMode(cg, BLEND_DESTINATION_IN);
+            CGContextDrawLinearGradient(
+                cg,
+                gradient,
+                objc::CGPoint { x: 0.0, y: 0.0 },
+                objc::CGPoint { x: fade, y: 0.0 },
+                0,
+            );
+            CGContextRestoreGState(cg);
+        }
+        if fade_right {
+            let edge = geometry.visible_width;
+            CGContextSaveGState(cg);
+            CGContextClipToRect(cg, objc::rect(edge - fade, 0.0, fade, height));
+            CGContextSetBlendMode(cg, BLEND_DESTINATION_IN);
+            CGContextDrawLinearGradient(
+                cg,
+                gradient,
+                objc::CGPoint { x: edge, y: 0.0 },
+                objc::CGPoint {
+                    x: edge - fade,
+                    y: 0.0,
+                },
+                0,
+            );
+            CGContextRestoreGState(cg);
+        }
+        CGGradientRelease(gradient);
+    }
+    CGColorSpaceRelease(space);
 }
 
 // one bitmap reused every frame, redone if scale changes
@@ -819,7 +904,7 @@ fn width_at(prefix: &[f64], position: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::window_geometry;
+    use super::{scroll_fades, window_geometry};
 
     // pretend every char is `width` points wide
     fn prefix(count: usize, width: f64) -> Vec<f64> {
@@ -882,6 +967,23 @@ mod tests {
             assert!(geometry.bright_x >= 0.0);
             assert!(geometry.bright_x <= geometry.visible_width);
         }
+    }
+
+    #[test]
+    fn scroll_fades_only_cut_off_edges() {
+        let line = prefix(60, 10.0);
+        let start = window_geometry(&line, 0.0, 220.0);
+        assert_eq!(scroll_fades(&start, line[60]), (false, true));
+        let early = window_geometry(&line, 10.0, 220.0);
+        assert_eq!(scroll_fades(&early, line[60]), (false, true));
+        let middle = window_geometry(&line, 30.0, 220.0);
+        assert_eq!(scroll_fades(&middle, line[60]), (true, true));
+        let end = window_geometry(&line, 60.0, 220.0);
+        assert_eq!(scroll_fades(&end, line[60]), (true, false));
+
+        let short = prefix(10, 10.0);
+        let fits = window_geometry(&short, 5.0, 220.0);
+        assert_eq!(scroll_fades(&fits, short[10]), (false, false));
     }
 
     #[test]
