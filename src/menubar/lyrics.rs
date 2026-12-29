@@ -146,7 +146,7 @@ struct MenubarLyrics {
     window_ctx: CGContextRef,
     window_scale: f64,
     shown: Option<Shown>,
-    last_draw: Option<Instant>,
+    next_draw: Option<Instant>,
     last_line: Option<usize>,
     line_started: Option<Instant>,
 }
@@ -183,7 +183,7 @@ pub(crate) fn install(button: Id) {
             window_ctx: ptr::null_mut(),
             window_scale: 0.0,
             shown: None,
-            last_draw: None,
+            next_draw: None,
             last_line: None,
             line_started: None,
         }
@@ -259,14 +259,34 @@ pub(crate) fn refresh() {
         return;
     };
     let now = Instant::now();
-    if ui
-        .last_draw
-        .is_some_and(|at| now.saturating_duration_since(at) < REDRAW_INTERVAL)
-    {
+    let Some(next_draw) = schedule_frame(ui.next_draw, now, REDRAW_INTERVAL) else {
         return;
-    }
-    ui.last_draw = Some(now);
+    };
+    ui.next_draw = Some(next_draw);
     unsafe { draw(ui, now) };
+}
+
+// the 60fps lyric timer ticks faster than 48fps; nudge the deadline so the
+// average cadence lands on 48 without dropping to every other tick
+fn schedule_frame(next_due: Option<Instant>, now: Instant, interval: Duration) -> Option<Instant> {
+    let Some(due) = next_due else {
+        return Some(now + interval);
+    };
+    if now < due {
+        return None;
+    }
+    let next = if now.saturating_duration_since(due) >= interval {
+        now + interval
+    } else {
+        due + interval
+    };
+    Some(next)
+}
+
+fn is_playing(ui: &MenubarLyrics) -> bool {
+    ui.anchor
+        .as_ref()
+        .is_some_and(|anchor| anchor.timing.rate.is_finite() && anchor.timing.rate > 0.0)
 }
 
 // any work for the lyric timer?
@@ -278,14 +298,9 @@ pub(crate) fn needs_animation() -> bool {
     if !ui.enabled || !ui.presented || !ui.has_track {
         return false;
     }
-    let playing = ui
-        .anchor
-        .as_ref()
-        .is_some_and(|anchor| anchor.timing.rate.is_finite() && anchor.timing.rate > 0.0);
-    let animating = ui
-        .line_started
-        .is_some_and(|started| started.elapsed() < LINE_ANIMATE);
-    (playing || animating) && matches!(&ui.status, LyricsStatus::Ready(_))
+    // keep ticking until the final animation frame clears line_started
+    let animating = ui.line_started.is_some();
+    (is_playing(ui) || animating) && matches!(&ui.status, LyricsStatus::Ready(_))
 }
 
 fn redraw_now(draw_ui: impl FnOnce(&mut MenubarLyrics, Instant)) {
@@ -294,7 +309,7 @@ fn redraw_now(draw_ui: impl FnOnce(&mut MenubarLyrics, Instant)) {
         return;
     };
     let now = Instant::now();
-    ui.last_draw = Some(now);
+    ui.next_draw = Some(now + REDRAW_INTERVAL);
     draw_ui(ui, now);
 }
 
@@ -339,7 +354,8 @@ unsafe fn draw_inner(ui: &mut MenubarLyrics, now: Instant) {
     };
     if ui.last_line != Some(index) {
         ui.last_line = Some(index);
-        ui.line_started = Some(now);
+        // paused/seeking lines just appear; no slow timer start or blank flash
+        ui.line_started = is_playing(ui).then_some(now);
     }
     draw_line(ui, &text, sweep, now);
 }
@@ -954,7 +970,8 @@ fn width_at(prefix: &[f64], position: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        line_animation, scroll_fades, window_geometry, LineGeometry, LINE_ANIMATE, LINE_RISE,
+        line_animation, schedule_frame, scroll_fades, window_geometry, LineGeometry, LINE_ANIMATE,
+        LINE_RISE, REDRAW_INTERVAL,
     };
     use std::time::{Duration, Instant};
 
@@ -1049,6 +1066,24 @@ mod tests {
             bright_x: 0.0,
         };
         assert_eq!(scroll_fades(&tiny_right, 300.4), (true, false));
+    }
+
+    #[test]
+    fn frames_schedule_at_average_48fps_on_a_60fps_tick() {
+        let start = Instant::now();
+        let mut next_due = None;
+        let mut draws = 0;
+        for tick in 0..=60 {
+            let now = start + Duration::from_nanos(tick * 1_000_000_000 / 60);
+            if let Some(next) = schedule_frame(next_due, now, REDRAW_INTERVAL) {
+                next_due = Some(next);
+                draws += 1;
+            }
+        }
+        assert!(
+            (47..=49).contains(&draws),
+            "drew {draws} frames in a second"
+        );
     }
 
     #[test]
