@@ -5,7 +5,7 @@
 //! its menu; its content switches between an attributed title (the `♪` icon or
 //! status text) and a rendered image of the current line with the sung part in
 //! the bright label color. Drawing pixels instead of per-character colors lets
-//! the sweep and the scroll move smoothly at the timer's 60 fps.
+//! the sweep and the scroll move smoothly, redrawn at up to ~30 fps.
 
 use std::ffi::c_void;
 use std::ptr;
@@ -87,6 +87,7 @@ struct LineLayout {
 struct LineDraw {
     text: String,
     width: f64,
+    scale: f64,
     dim_image: CGImageRef,
     bright_image: CGImageRef,
 }
@@ -113,7 +114,7 @@ struct MenubarLyrics {
     /// Whether the colors were built for the dark menu bar.
     dark: bool,
     line_height: f64,
-    baseline: f64,
+    text_y: f64,
     anchor: Option<TimeAnchor>,
     status: LyricsStatus,
     has_track: bool,
@@ -149,7 +150,7 @@ pub(crate) fn install(button: Id) {
             attrs_dim: ptr::null_mut(),
             dark: false,
             line_height: (ascender - descender).ceil() + VERTICAL_PADDING * 2.0,
-            baseline: -descender + VERTICAL_PADDING,
+            text_y: VERTICAL_PADDING,
             anchor: None,
             status: LyricsStatus::Idle,
             has_track: false,
@@ -373,8 +374,9 @@ unsafe fn draw_line(ui: &mut MenubarLyrics, text: &str, sweep: f64) {
     if ui.shown.as_ref() == Some(&key) {
         return;
     }
-    render_line_image(ui, &geometry);
-    ui.shown = Some(key);
+    if render_line_image(ui, &geometry) {
+        ui.shown = Some(key);
+    }
 }
 
 /// Rebuilds the color-carrying attribute dictionaries when the menu bar
@@ -459,22 +461,27 @@ unsafe fn release_image(image: CGImageRef) {
 }
 
 unsafe fn ensure_line_draw(ui: &mut MenubarLyrics, text: &str, width: f64) {
-    if ui.line_draw.as_ref().is_some_and(|line| line.text == text) {
+    let scale = backing_scale(ui.button);
+    if ui
+        .line_draw
+        .as_ref()
+        .is_some_and(|line| line.text == text && line.scale == scale)
+    {
         return;
     }
     if let Some(old) = ui.line_draw.take() {
         release_line(old);
     }
-    let scale = backing_scale();
     let dim = attributed_string(text, ui.attrs_dim);
     let bright = attributed_string(text, ui.attrs_bright);
-    let dim_image = render_text_image(dim, width, ui.line_height, ui.baseline, scale);
-    let bright_image = render_text_image(bright, width, ui.line_height, ui.baseline, scale);
+    let dim_image = render_text_image(dim, width, ui.line_height, ui.text_y, scale);
+    let bright_image = render_text_image(bright, width, ui.line_height, ui.text_y, scale);
     release_object(dim);
     release_object(bright);
     ui.line_draw = Some(LineDraw {
         text: text.to_owned(),
         width,
+        scale,
         dim_image,
         bright_image,
     });
@@ -485,7 +492,7 @@ unsafe fn render_text_image(
     text: Id,
     width: f64,
     height: f64,
-    baseline: f64,
+    text_y: f64,
     scale: f64,
 ) -> CGImageRef {
     let pixel_width = (width * scale).ceil().max(1.0) as usize;
@@ -534,10 +541,7 @@ unsafe fn render_text_image(
         (objc::CGPoint),
         text,
         c"drawAtPoint:",
-        objc::CGPoint {
-            x: 0.0,
-            y: baseline
-        }
+        objc::CGPoint { x: 0.0, y: text_y }
     );
     msg!(
         (),
@@ -554,17 +558,17 @@ unsafe fn render_text_image(
 
 /// Composes the visible slice from the cached line bitmaps and sets it on the
 /// status button.
-unsafe fn render_line_image(ui: &mut MenubarLyrics, geometry: &LineGeometry) {
-    let scale = backing_scale();
+unsafe fn render_line_image(ui: &mut MenubarLyrics, geometry: &LineGeometry) -> bool {
+    let scale = backing_scale(ui.button);
     let cg = ensure_window_context(ui, scale);
     if cg.is_null() {
-        return;
+        return false;
     }
     let Some(line) = ui.line_draw.as_ref() else {
-        return;
+        return false;
     };
     if line.dim_image.is_null() || line.bright_image.is_null() {
-        return;
+        return false;
     }
     let height = ui.line_height;
 
@@ -585,14 +589,14 @@ unsafe fn render_line_image(ui: &mut MenubarLyrics, geometry: &LineGeometry) {
 
     let full = CGBitmapContextCreateImage(cg);
     if full.is_null() {
-        return;
+        return false;
     }
     let pixel_width = (geometry.visible_width * scale).ceil().max(1.0);
     let pixel_height = (height * scale).ceil().max(1.0);
     let slice = CGImageCreateWithImageInRect(full, objc::rect(0.0, 0.0, pixel_width, pixel_height));
     CGImageRelease(full);
     if slice.is_null() {
-        return;
+        return false;
     }
     let image = msg!(
         Id,
@@ -606,13 +610,15 @@ unsafe fn render_line_image(ui: &mut MenubarLyrics, geometry: &LineGeometry) {
         }
     );
     CGImageRelease(slice);
-    if !image.is_null() {
-        let empty = attributed_string("", ui.attrs_dim);
-        msg!((), (Id), ui.button, c"setAttributedTitle:", empty);
-        release_object(empty);
-        msg!((), (Id), ui.button, c"setImage:", image);
-        release_object(image);
+    if image.is_null() {
+        return false;
     }
+    let empty = attributed_string("", ui.attrs_dim);
+    msg!((), (Id), ui.button, c"setAttributedTitle:", empty);
+    release_object(empty);
+    msg!((), (Id), ui.button, c"setImage:", image);
+    release_object(image);
+    true
 }
 
 /// The reusable max-width window bitmap, recreated if the backing scale changes.
@@ -649,8 +655,18 @@ unsafe fn ensure_window_context(ui: &mut MenubarLyrics, scale: f64) -> CGContext
     cg
 }
 
-fn backing_scale() -> f64 {
-    let screen = msg!(Id, (), class(c"NSScreen"), c"mainScreen");
+fn backing_scale(button: Id) -> f64 {
+    let window: Id = msg!(Id, (), button, c"window");
+    let screen = if window.is_null() {
+        ptr::null_mut()
+    } else {
+        msg!(Id, (), window, c"screen")
+    };
+    let screen = if screen.is_null() {
+        msg!(Id, (), class(c"NSScreen"), c"mainScreen")
+    } else {
+        screen
+    };
     if screen.is_null() {
         return 1.0;
     }
