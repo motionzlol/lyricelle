@@ -4,7 +4,7 @@ default-members = [".", "crates/adapter"]
 
 [package]
 name = "lyricelle"
-version = "0.4.3"
+version = "0.5.0"
 edition = "2021"
 description = "Word-by-word lyrics on the MacBook Touch Bar"
 publish = false
