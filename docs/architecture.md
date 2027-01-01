@@ -38,7 +38,7 @@ main.rs
   │     │     │     ├── lrc_red.rs  lrc.red search and TTML fetch
   │     │     │     ├── lyricsplus.rs LyricsPlus/KPoe lookup
   │     │     │     ├── unison.rs   Unison lookup
-  │     │     │     └── matching.rs candidate scoring
+  │     │     │     └── matching.rs   candidate scoring
   │     │     └── parse/
   │     │           ├── mod.rs      shared raw model
   │     │           ├── finalize.rs raw-to-model finalization and word normalization

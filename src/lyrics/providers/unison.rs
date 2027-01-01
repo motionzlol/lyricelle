@@ -76,17 +76,18 @@ pub(super) fn fetch_unison(want: &Track, duration: f64) -> ProviderResult {
     let format = string_field(data, "format").to_ascii_lowercase();
     let sync_type = string_field(data, "syncType").to_ascii_lowercase();
     let body = string_field(data, "lyrics");
-    if sync_type == "plain" || body.trim().is_empty() {
-        result.note = Some("no synced lyrics".into());
-        return result;
-    }
-    let parsed = if format == "ttml" {
-        parse_ttml(
-            body,
-            sync_type.contains("word") || sync_type.contains("rich"),
-        )
-    } else {
-        parse_lrc(body)
+    let word_hint = sync_type.contains("word") || sync_type.contains("rich");
+    let parsed = match (format.as_str(), sync_type.as_str()) {
+        ("ttml", _) => parse_ttml(body, word_hint),
+        ("lrc", "plain") => {
+            result.note = Some("no synced lyrics".into());
+            return result;
+        }
+        ("lrc", _) => parse_lrc(body),
+        _ => {
+            result.note = Some("no synced lyrics".into());
+            return result;
+        }
     };
     match parsed {
         Ok(lyrics) if lyrics.word_synced => result.word_synced = Some(lyrics),

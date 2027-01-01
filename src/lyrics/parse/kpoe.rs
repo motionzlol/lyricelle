@@ -16,10 +16,11 @@ pub(crate) fn parse_kpoe(root: &Value) -> Result<Lyrics, String> {
                 .and_then(Value::as_array)
         })
         .ok_or("no lyrics array")?;
-    let line_type = root
+    let word_type = root
         .get("type")
         .and_then(Value::as_str)
-        .is_some_and(|kind| kind.eq_ignore_ascii_case("line"));
+        .is_some_and(|kind| kind.eq_ignore_ascii_case("word"));
+    let line_type = !word_type;
 
     let mut raw = Vec::new();
     for entry in entries {
@@ -100,9 +101,19 @@ impl Phrase {
         if end_ms <= start_ms && count == 1 {
             end_ms = line_end_ms;
         }
+        let part = item.get("part").and_then(Value::as_bool).unwrap_or(false);
         let char_start = self.text.chars().count();
         self.text.push_str(piece);
         let char_end = self.text.chars().count();
+        // a fragment flagged `part` continues the previous word, so it
+        // extends that word instead of starting a new sweep step
+        if part {
+            if let Some(last) = self.words.last_mut() {
+                last.char_end = char_end;
+                last.end = Some(end_ms / 1000.0);
+                return;
+            }
+        }
         self.words.push(RawWord {
             char_start,
             char_end,
@@ -112,7 +123,7 @@ impl Phrase {
     }
 
     fn into_raw(self, fallback_start: f64, fallback_end: Option<f64>) -> RawLine {
-        let word_level = self.words.len() > 1;
+        let word_level = !self.words.is_empty();
         RawLine {
             text: self.text,
             start: fallback_start,
@@ -124,11 +135,15 @@ impl Phrase {
     }
 }
 
-// KPoe sends whole numbers as ms and fractions as seconds.
+// KPoe sends whole numbers as ms and fractions as seconds. negative
+// times are bogus, so drop them the same way in both shapes.
 fn to_ms(value: Option<&Value>) -> Option<f64> {
     let number = value?.as_f64()?;
+    if number < 0.0 {
+        return None;
+    }
     if number.fract() == 0.0 {
-        (number >= 0.0).then_some(number)
+        Some(number)
     } else {
         Some(number * 1000.0)
     }
@@ -139,8 +154,8 @@ mod tests {
     use super::parse_kpoe;
     use crate::lyrics::json;
 
-    fn word(payload: &str) -> Vec<crate::lyrics::Lyrics> {
-        vec![parse_kpoe(&json::parse(payload.as_bytes()).unwrap()).unwrap()]
+    fn word(payload: &str) -> crate::lyrics::Lyrics {
+        parse_kpoe(&json::parse(payload.as_bytes()).unwrap()).unwrap()
     }
 
     #[test]
@@ -154,7 +169,7 @@ mod tests {
                {"time":16000,"duration":400,"text":"(yeah)","isBackground":true}
              ]}
         ]}"#;
-        let lyrics = &word(payload)[0];
+        let lyrics = &word(payload);
         assert!(lyrics.word_synced);
         assert_eq!(lyrics.lines.len(), 1);
         let line = &lyrics.lines[0];
@@ -169,10 +184,27 @@ mod tests {
         let payload = r#"{"type":"Line","lyrics":[
             {"time":10000,"duration":2000,"text":"Just a line"}
         ]}"#;
-        let lyrics = &word(payload)[0];
+        let lyrics = &word(payload);
         assert!(!lyrics.word_synced);
         assert_eq!(lyrics.lines[0].text, "Just a line");
         assert_eq!(lyrics.lines[0].start, 10.0);
+    }
+
+    #[test]
+    fn part_fragments_join_the_previous_word() {
+        let payload = r#"{"type":"Word","lyrics":[
+            {"time":0,"duration":2000,"text":"don't stop",
+             "syllabus":[
+               {"time":0,"duration":300,"text":"do"},
+               {"time":300,"duration":300,"text":"n't ","part":true},
+               {"time":600,"duration":400,"text":"stop"}
+             ]}
+        ]}"#;
+        let lyrics = word(payload);
+        let line = &lyrics.lines[0];
+        assert_eq!(line.text, "don't stop");
+        assert_eq!(line.words.len(), 2);
+        assert_eq!(line.words[0].end, 0.6);
     }
 
     #[test]
@@ -181,7 +213,7 @@ mod tests {
             {"time":1.5,"duration":0.5,"text":"hi there",
              "syllabus":[{"time":1.5,"duration":0.25,"text":"hi "},{"time":1.75,"duration":0.25,"text":"there"}]}
         ]}"#;
-        let lyrics = &word(payload)[0];
+        let lyrics = &word(payload);
         assert_eq!(lyrics.lines[0].start, 1.5);
     }
 }
