@@ -36,14 +36,15 @@ main.rs
   │     │     ├── providers/
   │     │     │     ├── mod.rs      fetch orchestration and shared provider types
   │     │     │     ├── lrc_red.rs  lrc.red search and TTML fetch
-  │     │     │     ├── lrclib.rs   LRCLIB get/search and cooldown
-  │     │     │     └── matching.rs candidate scoring
+  │     │     │     ├── lyricsplus.rs LyricsPlus/KPoe lookup
+  │     │     │     ├── unison.rs   Unison lookup
+  │     │     │     └── matching.rs   candidate scoring
   │     │     └── parse/
   │     │           ├── mod.rs      shared raw model
   │     │           ├── finalize.rs raw-to-model finalization and word normalization
   │     │           ├── backing.rs  inline/overlapping backing-vocal attachment
   │     │           ├── ttml.rs     lrc.red TTML parser
-  │     │           ├── lyricsfile.rs Lyricsfile YAML parser
+  │     │           ├── kpoe.rs       LyricsPlus/KPoe JSON parser
   │     │           └── lrc.rs      enhanced LRC fallback
   │     └── touchbar/
   │           ├── mod.rs        Touch Bar policy, playback clock, dynamic regions, lifecycle
@@ -109,11 +110,12 @@ crates/adapter/            separate cdylib loaded by /usr/bin/perl
   `Instrumental`) as versioned binary files under
   `~/Library/Caches/lyricelle/lyrics/`; a disk hit answers immediately without
   the network, and corrupt entries are treated as misses.
-- **`lyrics/providers/`** implements lrc.red-first lookup (`lrc_red.rs`) with
-  LRCLIB fallback (`lrclib.rs`) and the title/artist/duration matcher
-  (`matching.rs`). `http.rs` wraps the system `/usr/bin/curl` for HTTPS GETs
-  and status codes; `json.rs` is a minimal JSON reader; `parse/` turns lrc.red
-  TTML, LRCLIB Lyricsfile YAML, and enhanced LRC into the shared line model.
+- **`lyrics/providers/`** implements lrc.red-first lookup (`lrc_red.rs`), then
+  LyricsPlus (`lyricsplus.rs`) and Unison (`unison.rs`), plus the
+  title/artist/duration matcher (`matching.rs`). `http.rs` wraps the system
+  `/usr/bin/curl` for HTTPS GETs and status codes; `json.rs` is a minimal JSON
+  reader; `parse/` turns TTML, KPoe JSON, and enhanced LRC into the shared
+  line model.
 - **`now_playing/`** owns the helper process and the reader thread. The thread
   parses binary frames into `Track` and `PlaybackTiming` values (`frames.rs`),
   computes each timing frame's transit from its monotonic capture stamp, stores
@@ -385,7 +387,8 @@ app::on_main_loop_tick ──► lyrics::request(&Track, duration)
         │                                   providers::fetch(track, duration)
         │                                              │
         │                     lrc.red search → match → ISRC metadata → TTML
-        │                     LRCLIB get → search → Lyricsfile / enhanced LRC
+        │                     LyricsPlus GET → KPoe JSON (word or line)
+        │                     Unison GET → TTML / enhanced LRC
         │                                              │
         │                         pending result stored only if generation matches
         ▼                                              ▼
@@ -402,23 +405,27 @@ artist (including featured-artist prefixes removed), and duration; the top
 three accepted hits are checked via `/s/<ISRC>.json`. A `sync: "word"` entry
 fetches `/s/<ISRC>.ttml`, which is parsed and returned. A `sync: "line"` entry
 is kept as a fallback while the remaining candidates are checked for word
-sync. If lrc.red yields no word-synced lyrics, LRCLIB is tried:
-`/api/get` with title, artist, album, and rounded duration first, then
-`/api/search`. LRCLIB records marked `hasWordSync` (Lyricsfile `lines[].words`)
-are preferred; otherwise their `lyricsfile` or `syncedLyrics` is parsed. A
-word-synced result from either provider wins over a line-synced result; a
-line-synced result is used only if no word-synced one exists. The HTTP client
-is `/usr/bin/curl` (12 s timeout, HTTPS-only redirects via `--proto-redir
-=https`, identifying `User-Agent`, and a response-size cap enforced while
-streaming stdout so older curl versions that ignore `--max-filesize` for
-chunked responses cannot buffer past the limit). Each lookup runs sequentially
-on its own worker thread. A 429 or 503 from LRCLIB starts a cooldown of at
-least its `Retry-After` header plus one second, during which LRCLIB is skipped;
-lrc.red is still tried. Transport errors, HTTP 408/429/5xx, invalid search
-JSON, and an active LRCLIB cooldown mark a provider result transient. If
-neither provider yields lyrics or an instrumental flag, the combined status is
-`Failed` when either provider was transient, and `Unavailable` only when both
-gave definitive answers.
+sync. If lrc.red yields no word-synced lyrics, LyricsPlus is tried: one GET to
+`lyricsplus.binimum.org/v2/lyrics/get` with title, artist, album, and rounded
+duration, plus a `source` order of
+`apple,lyricsplus,musixmatch,spotify,qq,deezer,musixmatch-word`. The KPoe
+response carries `lyrics[]` entries with `syllabus[]` fragments in
+milliseconds (fractional values are seconds); `isBackground` fragments become
+the line's backing lane. `type: "Line"` responses stay line-synced. If that
+also misses, Unison is tried (`unison.boidu.dev/lyrics?song=&artist=&album=&duration=`):
+the JSON `data.lyrics` body is TTML or enhanced LRC depending on `format`, and
+`syncType: "plain"` results are skipped since plain lyrics are never shown. A
+word-synced result from any provider wins over a line-synced one; line-synced
+results are kept in provider order (lrc.red, LyricsPlus, Unison) and used only
+if no word-synced result exists. The HTTP client is `/usr/bin/curl` (12 s
+timeout, HTTPS-only redirects via `--proto-redir =https`, identifying
+`User-Agent`, and a response-size cap enforced while streaming stdout so older
+curl versions that ignore `--max-filesize` for chunked responses cannot buffer
+past the limit). Each lookup runs sequentially on its own worker thread.
+Transport errors, HTTP 408/429/5xx, and invalid JSON mark a provider result
+transient. If no provider yields lyrics or an instrumental flag, the combined
+status is `Failed` when any provider was transient, and `Unavailable` only
+when all gave definitive answers.
 
 **Parsing.** All parsers produce `LyricLine { text, start, end, words, backing }`
 with each word holding a character range and start/end seconds. `backing` is an
@@ -433,13 +440,11 @@ timings are kept separate from the lead line.
   timed children does not duplicate them; a timed wrapper with plain text forms
   one backing word. XML entities and numeric references are decoded.
   Line-synced `<p>` text becomes a single synthetic word spanning the line.
-- Lyricsfile: the `lines` list is parsed directly (single/double-quoted and
-  plain YAML scalars, both lrclib's zero-indent and lrc.red's indented list
-  styles). Word fragments are concatenated to form the displayed text and
-  character ranges. Missing word `end_ms` values are inferred from the next
-  word's start, and the last word ends with the line. A line without `words`
-  becomes one synthetic word.
-- Enhanced LRC is a fallback if a LRCLIB record has no usable `lyricsfile`.
+- KPoe JSON: each `lyrics[]` entry's `syllabus[]` fragments concatenate into
+  the line text with per-fragment times; `isBackground` fragments form the
+  backing lane. Entries without syllables (or `type: "Line"` responses) become
+  one synthetic word spanning the line.
+- Enhanced LRC backs Unison `format: "lrc"` results.
   Inline `<mm:ss.xx>` tags become word ranges; plain LRC lines become one
   linear word. A `[offset:ms]` tag shifts every line and word timestamp, with a
   positive offset moving lyrics earlier. A `<` that does not start a valid timestamp is kept as literal
@@ -461,7 +466,7 @@ are dropped. Backing vocals are separated from the lead:
   lead's `end`. A word-timed lead with backing is also capped to its own final
   lead word so a stretched `<p>` end cannot delay or swallow the next line. A
   backing-only `<p>` is promoted to a lead line instead of being discarded.
-- Enhanced LRC or Lyricsfile word fragments with a trailing parenthetical or
+- Enhanced LRC or KPoe word fragments with a trailing parenthetical or
   bracketed phrase (for example `Hello (ooh yeah)`) split at the matching `(`
   or `[` when word boundaries are clean (a word that only carries leading
   whitespace before the bracket still splits), leaving the lead text in `text`
@@ -594,8 +599,8 @@ inline parentheses, or given as overlapping contained lines keep their own
 text and sweep; overlapping lines that extend well past the lead (some duets)
 are shown sequentially at their entry times instead. Plain unsynced lyrics are
 never shown. Text layout is Latin-oriented; the system font and width
-measurement handle any Unicode text the providers return. lrc.red and LRCLIB
-are independent community services, so a lookup can legitimately return
+measurement handle any Unicode text the providers return. lrc.red, LyricsPlus,
+and Unison are independent community services, so a lookup can legitimately return
 `No synced lyrics` even when the song has lyrics.
 
 ## Touch Bar contents

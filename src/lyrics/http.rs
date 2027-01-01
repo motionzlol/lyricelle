@@ -48,21 +48,14 @@ fn curl_error(status: ExitStatus, stderr: &[u8]) -> String {
 pub(crate) struct HttpResponse {
     pub(crate) status: u16,
     pub(crate) body: Vec<u8>,
-    /// Seconds from a `Retry-After` response header, when present and numeric.
-    pub(crate) retry_after: Option<u64>,
 }
 
-/// Splits curl's `--write-out "\n%{http_code}\n%header{retry-after}"` suffix
-/// from the response body.
-fn split_write_out(output: &[u8]) -> Option<(u16, Option<u64>, &[u8])> {
-    let retry_line_end = output.iter().rposition(|&byte| byte == b'\n')?;
-    let retry_text = std::str::from_utf8(&output[retry_line_end + 1..]).ok()?;
-    let before_retry = &output[..retry_line_end];
-    let status_line_end = before_retry.iter().rposition(|&byte| byte == b'\n')?;
-    let status_text = std::str::from_utf8(&before_retry[status_line_end + 1..]).ok()?;
+/// Splits curl's `--write-out "\n%{http_code}"` suffix from the response body.
+fn split_write_out(output: &[u8]) -> Option<(u16, &[u8])> {
+    let status_line_start = output.iter().rposition(|&byte| byte == b'\n')?;
+    let status_text = std::str::from_utf8(&output[status_line_start + 1..]).ok()?;
     let status = status_text.trim().parse::<u16>().ok()?;
-    let retry_after = retry_text.trim().parse::<u64>().ok();
-    Some((status, retry_after, &before_retry[..status_line_end]))
+    Some((status, &output[..status_line_start]))
 }
 
 pub(crate) fn get(
@@ -89,7 +82,7 @@ pub(crate) fn get(
         .arg("--header")
         .arg(format!("Accept: {accept}"))
         .arg("--write-out")
-        .arg("\n%{http_code}\n%header{retry-after}")
+        .arg("\n%{http_code}")
         .arg(url)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -148,7 +141,7 @@ pub(crate) fn get(
         return Err(curl_error(status, &stderr));
     }
 
-    let Some((status, retry_after, body)) = split_write_out(&stdout) else {
+    let Some((status, body)) = split_write_out(&stdout) else {
         return Err("curl response is missing its status code".into());
     };
     if body.len() > max_bytes {
@@ -158,7 +151,6 @@ pub(crate) fn get(
     Ok(HttpResponse {
         status,
         body: body.to_vec(),
-        retry_after,
     })
 }
 
@@ -216,21 +208,17 @@ mod tests {
     }
 
     #[test]
-    fn splits_status_and_retry_header_from_the_body() {
-        let (status, retry, body) = split_write_out(b"{\"x\":1}\n429\n17").unwrap();
+    fn splits_status_from_the_body() {
+        let (status, body) = split_write_out(b"{\"x\":1}\n429").unwrap();
         assert_eq!(status, 429);
-        assert_eq!(retry, Some(17));
         assert_eq!(body, b"{\"x\":1}");
 
-        let (status, retry, body) = split_write_out(b"body\nwith\nlines\n200\n").unwrap();
+        let (status, body) = split_write_out(b"body\nwith\nlines\n200").unwrap();
         assert_eq!(status, 200);
-        assert_eq!(retry, None);
         assert_eq!(body, b"body\nwith\nlines");
 
-        let (status, retry, body) =
-            split_write_out(b"\n200\nWed, 21 Oct 2015 07:28:00 GMT").unwrap();
+        let (status, body) = split_write_out(b"\n200").unwrap();
         assert_eq!(status, 200);
-        assert_eq!(retry, None);
         assert_eq!(body, b"");
 
         assert!(split_write_out(b"no suffix").is_none());

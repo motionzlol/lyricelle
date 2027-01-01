@@ -1,7 +1,7 @@
 //! Lyrics model, playback-time helpers, and the background lookup service.
 //!
-//! Lookups run on a worker thread; lrc.red is tried first, LRCLIB is the
-//! fallback. Results are cached per track and only the newest request may
+//! Lookups run on a worker thread; lrc.red is tried first, then LyricsPlus
+//! and Unison. Results are cached per track and only the newest request may
 //! publish an update.
 
 mod cache;

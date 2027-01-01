@@ -118,7 +118,7 @@ Show the currently playing song on the MacBook Touch Bar: a small album cover
 with the song title and artist at the far left, the current word-by-word lyric
 line sweeping left to right in the middle, the elapsed/total time just left of
 the close button, and a close button at the far right. Lyrics are fetched from
-lrc.red first, with LRCLIB as fallback. Tap anywhere else on the bar to
+lrc.red first, then LyricsPlus and Unison. Tap anywhere else on the bar to
 play/pause, swipe right for the next track, or swipe left for the previous
 track. The bar stays visible across apps; press the close button to collapse it
 to the Control Strip, and press the music-note button there to reopen it. A

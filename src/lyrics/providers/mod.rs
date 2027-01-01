@@ -1,16 +1,19 @@
-//! Lyrics lookup: lrc.red first (TTML), LRCLIB fallback (Lyricsfile, then LRC).
+//! Lyrics lookup: lrc.red first (TTML), then LyricsPlus, then Unison.
+//! Word-synced results win over line-synced ones regardless of provider.
 
 mod lrc_red;
-mod lrclib;
+mod lyricsplus;
 mod matching;
+mod unison;
 
 use crate::lyrics::{Lyrics, LyricsStatus};
 use crate::now_playing::Track;
 
 use super::json::Value;
 use lrc_red::fetch_lrc_red;
-use lrclib::fetch_lrclib;
+use lyricsplus::fetch_lyricsplus;
 use matching::score_candidate;
+use unison::fetch_unison;
 
 pub(crate) const USER_AGENT: &str = concat!(
     "Lyricelle/",
@@ -26,7 +29,7 @@ const HTTP_TIMEOUT_SECS: u64 = 12;
 pub(crate) struct FetchResult {
     pub(crate) status: LyricsStatus,
     pub(crate) detail: String,
-    /// Provider name when `status` carries lyric data ("lrc.red" or "LRCLIB").
+    /// Provider name when `status` carries lyric data.
     pub(crate) source: Option<&'static str>,
 }
 
@@ -115,13 +118,22 @@ pub(crate) fn fetch(want: &Track, duration: f64) -> FetchResult {
         .finish("lrc.red");
     }
 
-    let lrclib = fetch_lrclib(want, duration);
-    if lrclib.word_synced.is_some() {
+    let lyricsplus = fetch_lyricsplus(want, duration);
+    if lyricsplus.word_synced.is_some() {
         return ProviderResult {
-            word_synced: lrclib.word_synced,
+            word_synced: lyricsplus.word_synced,
             ..ProviderResult::default()
         }
-        .finish("LRCLIB");
+        .finish("LyricsPlus");
+    }
+
+    let unison = fetch_unison(want, duration);
+    if unison.word_synced.is_some() {
+        return ProviderResult {
+            word_synced: unison.word_synced,
+            ..ProviderResult::default()
+        }
+        .finish("Unison");
     }
 
     if let Some(lyrics) = lrc_red.line_synced {
@@ -131,12 +143,19 @@ pub(crate) fn fetch(want: &Track, duration: f64) -> FetchResult {
         }
         .finish("lrc.red");
     }
-    if let Some(lyrics) = lrclib.line_synced {
+    if let Some(lyrics) = lyricsplus.line_synced {
         return ProviderResult {
             line_synced: Some(lyrics),
             ..ProviderResult::default()
         }
-        .finish("LRCLIB");
+        .finish("LyricsPlus");
+    }
+    if let Some(lyrics) = unison.line_synced {
+        return ProviderResult {
+            line_synced: Some(lyrics),
+            ..ProviderResult::default()
+        }
+        .finish("Unison");
     }
 
     if lrc_red.instrumental {
@@ -146,21 +165,31 @@ pub(crate) fn fetch(want: &Track, duration: f64) -> FetchResult {
         }
         .finish("lrc.red");
     }
-    if lrclib.instrumental {
+    if lyricsplus.instrumental {
         return ProviderResult {
             instrumental: true,
             ..ProviderResult::default()
         }
-        .finish("LRCLIB");
+        .finish("LyricsPlus");
+    }
+    if unison.instrumental {
+        return ProviderResult {
+            instrumental: true,
+            ..ProviderResult::default()
+        }
+        .finish("Unison");
     }
 
-    let transient = lrc_red.transient || lrclib.transient;
+    let transient = lrc_red.transient || lyricsplus.transient || unison.transient;
     let mut notes = Vec::new();
     if let Some(note) = lrc_red.note {
         notes.push(format!("lrc.red: {note}"));
     }
-    if let Some(note) = lrclib.note {
-        notes.push(format!("LRCLIB: {note}"));
+    if let Some(note) = lyricsplus.note {
+        notes.push(format!("LyricsPlus: {note}"));
+    }
+    if let Some(note) = unison.note {
+        notes.push(format!("Unison: {note}"));
     }
     let detail = if notes.is_empty() {
         "no synced lyrics found".into()
@@ -235,7 +264,7 @@ mod tests {
             transient: false,
             ..ProviderResult::default()
         }
-        .finish("LRCLIB");
+        .finish("LyricsPlus");
         assert_eq!(definitive.status, LyricsStatus::Unavailable);
         assert_eq!(definitive.source, None);
 
@@ -252,9 +281,9 @@ mod tests {
             word_synced: Some(lyrics(true)),
             ..ProviderResult::default()
         }
-        .finish("LRCLIB");
+        .finish("LyricsPlus");
         assert!(matches!(word.status, LyricsStatus::Ready(ref l) if l.word_synced));
-        assert_eq!(word.source, Some("LRCLIB"));
+        assert_eq!(word.source, Some("LyricsPlus"));
     }
 
     #[test]
