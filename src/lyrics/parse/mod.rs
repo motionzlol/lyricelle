@@ -1,14 +1,14 @@
-//! Parsers that turn lrc.red TTML, Lyricsfile YAML (LRCLIB), and enhanced LRC
-//! into the app's single word-timed lyric model.
+//! Parsers that turn TTML, KPoe JSON, and enhanced LRC into the app's
+//! single word-timed lyric model.
 
 mod backing;
 mod finalize;
+mod kpoe;
 mod lrc;
-mod lyricsfile;
 mod ttml;
 
+pub(crate) use kpoe::parse_kpoe;
 pub(crate) use lrc::parse_lrc;
-pub(crate) use lyricsfile::parse_lyricsfile;
 pub(crate) use ttml::parse_ttml;
 
 use finalize::finalize;

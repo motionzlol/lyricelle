@@ -614,7 +614,7 @@ mod tests {
             "old-track",
             6,
             0,
-            result(ready.clone(), Some("LRCLIB")),
+            result(ready.clone(), Some("LyricsPlus")),
             fetched_at(),
             start,
             &track,
@@ -649,7 +649,7 @@ mod tests {
         let line_entry = CachedEntry {
             status: LyricsStatus::Ready(lyrics(false)),
             fetched_at: fetched_at(),
-            source: Some("LRCLIB".into()),
+            source: Some("LyricsPlus".into()),
         };
         assert!(!needs_line_upgrade(&line_entry, fetched_at()));
         assert!(!needs_line_upgrade(
@@ -699,7 +699,7 @@ mod tests {
         let line_entry = CachedEntry {
             status: LyricsStatus::Ready(lyrics(false)),
             fetched_at: fetched_at(),
-            source: Some("LRCLIB".into()),
+            source: Some("LyricsPlus".into()),
         };
         let mut service = current_service("track");
         service.cache.insert("track".into(), line_entry.clone());
@@ -707,7 +707,7 @@ mod tests {
 
         let stored = service.complete_revalidation(
             "track",
-            result(line_entry.status.clone(), Some("LRCLIB")),
+            result(line_entry.status.clone(), Some("LyricsPlus")),
             later,
         );
         let stored = stored.expect("refreshed entry persisted");
@@ -738,7 +738,7 @@ mod tests {
             CachedEntry {
                 status: LyricsStatus::Ready(lyrics(false)),
                 fetched_at: fetched_at(),
-                source: Some("LRCLIB".into()),
+                source: Some("LyricsPlus".into()),
             },
         );
         let upgraded = LyricsStatus::Ready(lyrics(true));
@@ -795,7 +795,7 @@ mod tests {
                 "track",
                 old_generation,
                 0,
-                result(ready.clone(), Some("LRCLIB")),
+                result(ready.clone(), Some("LyricsPlus")),
                 fetched_at(),
                 Instant::now(),
                 &track(),
@@ -832,7 +832,7 @@ mod tests {
             "track",
             old_generation,
             0,
-            result(line, Some("LRCLIB")),
+            result(line, Some("LyricsPlus")),
             fetched_at(),
             Instant::now(),
             &track(),
@@ -851,7 +851,7 @@ mod tests {
             "track",
             current_generation,
             0,
-            result(LyricsStatus::Ready(lyrics(false)), Some("LRCLIB")),
+            result(LyricsStatus::Ready(lyrics(false)), Some("LyricsPlus")),
             fetched_at(),
             Instant::now(),
             &track(),

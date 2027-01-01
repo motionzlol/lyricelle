@@ -253,11 +253,11 @@ mod tests {
     fn roundtrips_line_synced_entries_for_later_upgrades() {
         let key = "track";
         let status = LyricsStatus::Ready(sample_lyrics(false));
-        let encoded = encode_entry(key, &status, Some("LRCLIB"), fetched_at()).unwrap();
+        let encoded = encode_entry(key, &status, Some("LyricsPlus"), fetched_at()).unwrap();
         let decoded = decode_entry(key, &encoded).unwrap();
         assert!(matches!(decoded.status, LyricsStatus::Ready(ref l) if !l.word_synced));
         assert_eq!(decoded.fetched_at, fetched_at());
-        assert_eq!(decoded.source.as_deref(), Some("LRCLIB"));
+        assert_eq!(decoded.source.as_deref(), Some("LyricsPlus"));
 
         let encoded = encode_entry(key, &status, None, fetched_at()).unwrap();
         assert_eq!(decode_entry(key, &encoded).unwrap().source, None);
@@ -362,11 +362,11 @@ mod tests {
         let dir = temp_dir("disk");
         let key = "hello\u{1f}world\u{1f}album\u{1f}200";
         let status = LyricsStatus::Ready(sample_lyrics(false));
-        store_in(&dir, key, &status, Some("LRCLIB"), fetched_at());
+        store_in(&dir, key, &status, Some("LyricsPlus"), fetched_at());
         let loaded = load_from(&dir, key).unwrap();
         assert_eq!(loaded.status, status);
         assert_eq!(loaded.fetched_at, fetched_at());
-        assert_eq!(loaded.source.as_deref(), Some("LRCLIB"));
+        assert_eq!(loaded.source.as_deref(), Some("LyricsPlus"));
         assert_eq!(load_from(&dir, "missing"), None);
         let _ = fs::remove_dir_all(&dir);
     }
